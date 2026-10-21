@@ -1,6 +1,7 @@
 """Periodic reconciliation cron jobs. SEED-5, SEED-6, SEED-7."""
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -16,7 +17,7 @@ from app.nirvana.normalise import nirvana_task_to_normalised
 from app.todoist.client import TodoistAPIError, TodoistNotFoundError, TodoistRateLimitError
 from app.todoist.sync_manager import load_sync_token, save_sync_token
 from app.worker.enqueue import enqueue_sync
-from app.zoho.client import ZohoAPIError, ZohoNotFoundError, ZohoRateLimitError
+from app.zoho.client import ZohoAPIError, ZohoAuthError, ZohoNotFoundError, ZohoRateLimitError
 from app.zoho.normalise import zoho_record_to_normalised
 from app.zoho.state import token_state
 from app.zoho.token_manager import upsert_kv
@@ -157,6 +158,103 @@ NIRVANA_POLL_PAGE_SIZE = 200  # get_tasks() per-page size (D-04)
 NIRVANA_POLL_MAX_PAGES = 25  # safety cap: 5000 Zoho-tagged tasks, defensive only
 
 
+async def _process_nirvana_task(
+    raw_task: dict,
+    *,
+    ctx: dict,
+    is_trashed: bool,
+) -> str | None:
+    """Diff one raw Nirvana task against sync_state; enqueue a sync when the
+    canonical hash moved. Returns an event string on enqueue, else None.
+
+    `is_trashed=True` marks a task that came from the SECOND walk
+    (get_tasks(tags=["Zoho"], state="trash")). Nirvana moves completed tasks
+    into trash, so this walk is the only way the poll can see a completion
+    (RESEARCH.md BLOCKER-3 — `state` is a QUERY FILTER, never a response
+    field, so `task.get("state")` would read None forever).
+
+    Sync-origin policy (2026-10-21): an unlinked task is skipped, never
+    created in Zoho. See the comment at the `state is None` branch below
+    and Plan 10-01.
+    """
+    settings = get_settings()
+    redis = ctx["redis"]
+    session_factory = ctx["session_factory"]
+
+    nirvana_id = str(raw_task.get("id"))
+    norm = nirvana_task_to_normalised(raw_task)
+    current_hash = canonical_hash(norm)
+
+    async with session_factory() as session:
+        result = await session.execute(
+            select(SyncState).where(
+                SyncState.external_task_id == nirvana_id,
+                SyncState.provider == "nirvana",
+            )
+        )
+        state = result.scalar_one_or_none()
+
+    if state is None:
+        log.debug("nirvana_poll_sweep_unmatched_task", nirvana_id=nirvana_id)
+        return None
+
+    if state.last_hash == current_hash:
+        return None
+
+    # ---- IDEMPOTENCE GUARD (direction 5) --------------------------
+    # Only consulted when Nirvana says the task is done. If Zoho already
+    # carries a terminal Status AND nothing else drifted, there is nothing
+    # to write — rewriting would burn a Zoho API call and generate a
+    # misleading SyncEvent every cycle.
+    #
+    # Priority MUST be neutralised to Zoho's before comparing: Nirvana has
+    # no priority mapping (2026-07-28 decision), so nirvana_task_to_normalised
+    # returns a placeholder that would differ from Zoho's real priority on
+    # every single comparison and make this guard permanently dead code.
+    # This mirrors app.worker.jobs._execute_sync lines 200-201 exactly.
+    if norm.is_completed:
+        try:
+            ctx["zoho_client"].access_token = token_state["access_token"]
+            response = await ctx["zoho_client"].get_task(state.zoho_task_id)
+            zoho_norm = zoho_record_to_normalised(
+                (response.get("data") or [{}])[0], settings.zoho_terminal_statuses_list
+            )
+        except (ZohoAuthError, ZohoNotFoundError, ZohoRateLimitError, ZohoAPIError) as exc:
+            # Never let a failed guard swallow a real divergence — fall
+            # through and enqueue. The kill-switch on orphan_sweep is the
+            # backstop, not this guard.
+            log.warning(
+                "nirvana_poll_sweep_terminal_check_failed",
+                zoho_task_id=state.zoho_task_id,
+                error=str(exc),
+            )
+        else:
+            if zoho_norm.is_completed:
+                mirror = replace(norm, is_completed=False, priority=zoho_norm.priority)
+                other = replace(zoho_norm, is_completed=False, priority=zoho_norm.priority)
+                if canonical_hash(mirror) == canonical_hash(other):
+                    log.info(
+                        "nirvana_poll_sweep_completion_noop",
+                        zoho_task_id=state.zoho_task_id,
+                        nirvana_id=nirvana_id,
+                    )
+                    return None
+
+    log.info(
+        "nirvana_poll_sweep_enqueued",
+        zoho_task_id=state.zoho_task_id,
+        nirvana_id=nirvana_id,
+        is_completed=norm.is_completed,
+        is_trashed=is_trashed,
+    )
+    await enqueue_sync(redis, state.zoho_task_id, defer_secs=0, source="nirvana_poll")
+    return (
+        f"completed Zoho {state.zoho_task_id} <- Nirvana {nirvana_id}"
+        if norm.is_completed
+        else f"updated Zoho {state.zoho_task_id} <- Nirvana {nirvana_id}"
+    )
+
+
 async def nirvana_poll_sweep(ctx: dict) -> None:
     """Nirvana has no webhook equivalent (D-09) — this cron is the ONLY signal for
     Nirvana-side changes. Always registered (Plan 07); no-ops when TASK_PROVIDER
@@ -176,6 +274,10 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     Scope is a policy boundary, not just a performance one: only Zoho-origin
     tasks sync. See the SYNC ORIGIN POLICY comment at the tags filter below
     and the `state is None` branch. Do not widen either.
+
+    A second paginated walk with state="trash" is required, not optional:
+    Nirvana moves completed tasks out of the default state, and `state` is a
+    query filter rather than a response field (RESEARCH.md BLOCKER-3).
     """
     settings = get_settings()
     if settings.task_provider != "nirvana":
@@ -217,47 +319,50 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
             hint="Zoho-tagged tasks may exceed the pagination safety cap; some may be missed this cycle.",
         )
 
-    enqueued = 0
+    # Second walk: trash. `state` is a QUERY FILTER, not a response field
+    # (RESEARCH.md BLOCKER-3) — a completed Nirvana task leaves the default
+    # walk entirely, so without this the poll would never see a completion.
+    # Live probe 2026-10-21: 25 Zoho-tagged active tasks, 8 Zoho-tagged trashed
+    # tasks, zero overlap. A failure here must NOT abort the default walk's
+    # results, so it is caught and logged.
+    try:
+        trashed = await task_provider.get_tasks_paginated(
+            page_size=NIRVANA_POLL_PAGE_SIZE,
+            max_pages=NIRVANA_POLL_MAX_PAGES,
+            tags=["Zoho"],
+            state="trash",
+        )
+    except (NirvanaRateLimitError, NirvanaAPIError) as exc:
+        trashed = []
+        log.warning("nirvana_poll_sweep_trash_walk_failed", error=str(exc))
+
+    # Defensive de-dup: the two walks are disjoint live, but a task that is
+    # mid-transition could appear in both. Processing it twice would enqueue
+    # twice (harmless — enqueue_sync dedups on sync:{zoho_task_id}) and double-
+    # count in the cycle summary that Plan 10-06 adds.
+    default_ids = {str(t.get("id")) for t in tasks}
+    trashed_only = [t for t in trashed if str(t.get("id")) not in default_ids]
+
+    events: list[str] = []
     for raw_task in tasks:
-        nirvana_id = str(raw_task.get("id"))
-        norm = nirvana_task_to_normalised(raw_task)
-        current_hash = canonical_hash(norm)
-
-        async with session_factory() as session:
-            result = await session.execute(
-                select(SyncState).where(
-                    SyncState.external_task_id == nirvana_id,
-                    SyncState.provider == "nirvana",
-                )
-            )
-            state = result.scalar_one_or_none()
-
-        # SYNC ORIGIN POLICY (2026-10-21): a Zoho-tagged Nirvana task with no
-        # sync_state row is NOT a TODO and NOT a hook for a create path.
-        # Under the policy it can only be one of two things:
-        #   (a) a Nirvana-side task the user manually tagged "Zoho" — which
-        #       per the policy stays Nirvana-only like any other; or
-        #   (b) a sync_state row that was lost or never restored.
-        # Both cases resolve the same way: do nothing this cycle. Creating a
-        # Zoho task here would violate the policy and would also be an
-        # unbounded creation path — `zoho_task_id` is the sync_state primary
-        # key and there is no unique constraint on (external_task_id,
-        # provider), so a create branch is a mass-creation hazard, not a
-        # feature. See memory `sync-origin-policy.md` rule 1.
-        if state is None:
-            log.debug("nirvana_poll_sweep_unmatched_task", nirvana_id=nirvana_id)
-            continue
-
-        if state.last_hash != current_hash:
-            log.info("nirvana_poll_sweep_enqueued", zoho_task_id=state.zoho_task_id)
-            await enqueue_sync(redis, state.zoho_task_id, defer_secs=0, source="nirvana_poll")
-            enqueued += 1
+        event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=False)
+        if event is not None:
+            events.append(event)
+    for raw_task in trashed_only:
+        event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=True)
+        if event is not None:
+            events.append(event)
 
     async with session_factory() as session:
         await upsert_kv(session, KV_NIRVANA_POLL_LAST_RUN, datetime.now(timezone.utc).isoformat())
         await session.commit()
 
-    log.info("nirvana_poll_sweep_complete", task_count=len(tasks), enqueued=enqueued)
+    log.info(
+        "nirvana_poll_sweep_complete",
+        task_count=len(tasks),
+        trashed_count=len(trashed_only),
+        enqueued=len(events),
+    )
 
 
 def _provider_client_for_row(ctx: dict, provider: str) -> Any:

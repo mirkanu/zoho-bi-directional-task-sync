@@ -951,6 +951,7 @@ def _make_nirvana_ctx():
         "redis": mock_redis,
         "session_factory": MagicMock(),
         "task_provider": AsyncMock(),
+        "zoho_client": AsyncMock(),
     }
 
 
@@ -1125,18 +1126,23 @@ async def test_nirvana_poll_sweep_last_run_updated(complete_env, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_sync_origin_policy_poll_scope_is_zoho_tagged_only(complete_env, monkeypatch):
-    """POLICY: nirvana_poll_sweep must scope its Nirvana walk to
+    """POLICY: nirvana_poll_sweep must scope its DEFAULT Nirvana walk to
     tags=["Zoho"] and nothing wider. Dropping or widening that filter is a
     policy regression — RESEARCH.md BLOCKER-2 options B and C were rejected
-    by the user on 2026-10-21 (24 and 218 mass-created Zoho tasks)."""
+    by the user on 2026-10-21 (24 and 218 mass-created Zoho tasks).
+
+    Plan 10-02 added a SECOND walk with state="trash" to see completed tasks
+    (BLOCKER-3). That walk must ALSO keep the tags=["Zoho"] filter — see
+    test_nirvana_poll_sweep_second_walk_targets_zoho_tagged_trash. This test
+    still asserts the DEFAULT walk is the original policy boundary."""
     from app.worker.reconciler import nirvana_poll_sweep
 
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
-    seen_kwargs = {}
+    seen_kwargs_calls: list[dict] = []
 
     async def capture(**kwargs):
-        seen_kwargs.update(kwargs)
+        seen_kwargs_calls.append(dict(kwargs))
         return []
 
     ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=capture)
@@ -1147,12 +1153,14 @@ async def test_sync_origin_policy_poll_scope_is_zoho_tagged_only(complete_env, m
 
     await nirvana_poll_sweep(ctx)
 
-    assert seen_kwargs.get("tags") == ["Zoho"], (
-        f"poll scope was widened — tags={seen_kwargs.get('tags')!r}. "
+    assert seen_kwargs_calls, "expected get_tasks_paginated to be called at least once"
+    default_walk = seen_kwargs_calls[0]
+    assert default_walk.get("tags") == ["Zoho"], (
+        f"poll scope was widened — tags={default_walk.get('tags')!r}. "
         "Only Zoho-origin tasks may be polled."
     )
-    assert "state" not in seen_kwargs, (
-        "the default walk must not be scoped to a state filter; trash is a "
+    assert "state" not in default_walk, (
+        "the DEFAULT walk must not be scoped to a state filter; trash is a "
         "separate walk (Plan 10-02/10-03), never a narrowing of this one"
     )
 
