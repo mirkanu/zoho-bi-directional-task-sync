@@ -1565,3 +1565,283 @@ async def test_orphan_sweep_emits_summary_even_when_loop_raises(complete_env, mo
     mock_cycle_summary.assert_awaited_once()
     assert len(mock_cycle_summary.call_args.args[1]) == 2
 
+
+
+# ===========================================================================
+# Phase 10 Plan 03 — DIRECTION 6: authoritative trash walk + ordering guard
+# ===========================================================================
+#
+# Before this plan there was no explicit trash edge. A trashed Nirvana task
+# vanished from NirvanaClient.fetch() (which filters tags=["Zoho"] with no
+# trash awareness), raised NirvanaNotFoundError, and orphan_sweep recorded it
+# as "external missing" — two cycles later _handle_orphan deleted the Zoho
+# task. A detection failure converted into a deletion, the same shape as the
+# 2026-07-28 (64 tasks) and 2026-10-20 (76 tasks) incidents.
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_trash_deletes_linked_zoho_task(complete_env, monkeypatch):
+    """DIRECTION 6: a Zoho-tagged Nirvana task that is trashed but NOT done
+    is a deliberate delete. The trash walk deletes the linked Zoho task,
+    removes the sync_state row, and records a SyncEvent(action='trash').
+    It must NOT go through orphan_sweep's two-cycle "missing" detector."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-GONE", "name": "Deleted by hand", "due": None, "done": False}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-GONE"
+    state.external_task_id = "N-GONE"
+    state.provider = "nirvana"
+    state.last_hash = "hash_that_matches"   # trash must be handled BEFORE the hash check
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z-GONE", "Subject": "Deleted by hand"}]}
+    )
+
+    mock_delete_zoho = AsyncMock()
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_delete_zoho.assert_called_once()
+    assert mock_delete_zoho.call_args.args[0] == "Z-GONE"
+    mock_enqueue.assert_not_called()      # a delete is not a sync
+    sess.delete.assert_awaited()           # sync_state row removed
+    from app.db.models import SyncEvent
+    added = [c.args[0] for c in sess.add.call_args_list]
+    trash_events = [o for o in added if hasattr(o, "action") and o.action == "trash"]
+    assert len(trash_events) == 1, f"expected a SyncEvent(action='trash'), got {added!r}"
+    assert trash_events[0].source == "nirvana_trash"
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_done_and_trashed_routes_to_status_not_delete(complete_env, monkeypatch):
+    """Completing a Nirvana task moves it into trash. Trash + done therefore
+    means "finished", and must route to direction 5 (Zoho terminal Status) —
+    NOT to a deletion. Deleting on completion would destroy real work."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-DONE"
+    state.external_task_id = "N-DONE"
+    state.provider = "nirvana"
+    state.last_hash = "stale_hash"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+    # Zoho is NOT terminal yet -> guard does not skip -> enqueue.
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z-DONE", "Subject": "Finished",
+                                "Priority": "High", "Status": "In Progress"}]}
+    )
+
+    mock_delete_zoho = AsyncMock()
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_delete_zoho.assert_not_called()
+    mock_enqueue.assert_called_once()
+    assert mock_enqueue.call_args.args[1] == "Z-DONE"
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_trashed_unlinked_task_stays_isolated(complete_env, monkeypatch):
+    """POLICY: the trash branch sits AFTER the `state is None` guard. A
+    Zoho-tagged Nirvana task that the user trashed by hand, with no
+    sync_state row, must still do nothing — no delete, no insert."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-ORPHAN-TRASH", "name": "Hand-trashed note",
+                     "due": None, "done": False}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    factory, sess = _mock_session_factory_with_state(None)  # no sync_state row
+    ctx["session_factory"] = factory
+
+    mock_delete_zoho = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_delete_zoho.assert_not_called()
+    from app.db.models import SyncState
+    added = [c.args[0] for c in sess.add.call_args_list]
+    assert not any(isinstance(o, SyncState) for o in added)
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_respects_trash_delete_kill_switch(complete_env, monkeypatch):
+    """ZTS_DISABLE_ORPHAN_SWEEP guards ONLY orphan_sweep() — it does not reach
+    the poll's trash walk. ZTS_DISABLE_TRASH_DELETE is that missing switch and
+    it defaults to DISABLED, so a deployed-but-unreviewed trash walk is inert.
+
+    While it is on, the row must be left COMPLETELY untouched: no delete, no
+    enqueue, and critically no zts:processed: stamp. A stamp with no decision
+    would make the ordering guard stand orphan_sweep down forever for a row
+    that nothing ever resolves."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-GONE", "name": "Deleted by hand", "due": None, "done": False}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-GONE"
+    state.external_task_id = "N-GONE"
+    state.provider = "nirvana"
+    state.last_hash = "stale_hash"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+
+    settings = _FakeSettings("nirvana")
+    settings.zts_disable_trash_delete = True
+    mock_delete_zoho = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: settings)
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_delete_zoho.assert_not_called()
+    ctx["redis"].set.assert_not_awaited()   # no decision -> no stamp
+    sess.delete.assert_not_awaited()
+    added = [c.args[0] for c in sess.add.call_args_list]
+    assert not any(getattr(o, "action", None) == "trash" for o in added)
+
+
+def test_trash_delete_kill_switch_defaults_to_disabled(complete_env):
+    """The safe default is the whole point of the switch: a deployment that
+    never sets ZTS_DISABLE_TRASH_DELETE must NOT have an armed delete path."""
+    from app.core.config import Settings
+
+    assert Settings().zts_disable_trash_delete is True
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_skips_row_already_processed_by_poll(complete_env, monkeypatch):
+    """ORDERING GUARD: nirvana_poll_sweep and orphan_sweep both fire at
+    :00. When the poll has already stamped the row this cycle,
+    _handle_orphan must stand down — no deletes, no sync_state removal.
+
+    Run twice on purpose: once WITHOUT the stamp as a positive control (the
+    same fixture DOES delete, so the second run's skip is caused by the guard
+    and not by some unrelated part of the setup), then WITH it."""
+    from app.worker.reconciler import orphan_sweep
+    from app.nirvana.client import NirvanaNotFoundError
+
+    def _scenario():
+        state = _make_state(zoho_task_id="Z-N", todoist_task_id="N1", orphan_check_count=3)
+        state.provider = "nirvana"
+        factory, sess = _mock_session_factory_with_rows([state])
+        ctx = _make_reconciler_ctx()
+        ctx["session_factory"] = factory
+        ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-N"))
+        ctx["nirvana_client"].fetch = AsyncMock(side_effect=NirvanaNotFoundError("gone"))
+        return ctx, sess
+
+    # --- positive control: no stamp -> the orphan path DOES delete ---
+    ctx, sess = _scenario()
+    _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    assert mock_delete_zoho.await_count == 1, (
+        "positive control failed — the orphan path did not delete an "
+        "un-stamped confirmed orphan, so the guarded run below proves nothing"
+    )
+    sess.delete.assert_awaited()
+
+    # --- guarded: poll already handled the row this cycle ---
+    ctx, sess = _scenario()
+    ctx["redis"].get = AsyncMock(return_value="1")   # poll already handled it
+    _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    mock_delete_zoho.assert_not_called()
+    ctx["nirvana_client"].delete.assert_not_called()
+    sess.delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_orphan_guard_fails_open_when_redis_unavailable(complete_env, monkeypatch):
+    """T-10-03-03: a Redis outage must never silently disable the orphan path.
+    The guard fails OPEN — the two-cycle confirmation is the real safety net."""
+    from app.worker.reconciler import orphan_sweep
+    from app.nirvana.client import NirvanaNotFoundError
+
+    state = _make_state(zoho_task_id="Z-N", todoist_task_id="N1", orphan_check_count=3)
+    state.provider = "nirvana"
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+    ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-N"))
+    ctx["nirvana_client"].fetch = AsyncMock(side_effect=NirvanaNotFoundError("gone"))
+
+    async def redis_down(*args, **kwargs):
+        raise ConnectionError("redis is gone")
+
+    ctx["redis"].get = AsyncMock(side_effect=redis_down)
+
+    _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    mock_delete_zoho.assert_awaited_once()
+
+
+def test_orphan_sweep_guard_expires_within_the_hour():
+    """A guard that never expires would silently disable orphan_sweep for
+    every row it ever touched. 30 minutes < the 60-minute orphan_sweep
+    cadence is the invariant that keeps it a same-cycle de-dup."""
+    from app.worker.reconciler import ORPHAN_PROCESSED_KEY_TTL_SECONDS
+    assert 0 < ORPHAN_PROCESSED_KEY_TTL_SECONDS < 3600
