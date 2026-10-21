@@ -137,3 +137,92 @@ async def test_cycle_summary_escapes_row_content(complete_env, _clear_settings_c
     assert "<script>" not in html
     assert "&lt;script&gt;" in html
     assert "&amp;" in html
+
+
+# ===========================================================================
+# Quick task 261021-np0 — SEVERITY FILTER (the flood fix)
+# ===========================================================================
+#
+# Arming the sweep crons on 2026-10-21 turned send_cycle_summary into a
+# flood: it fires on ANY event line and both sweeps run every 15 minutes,
+# so a cycle that synced one title produced an email (~48/hour, burning
+# the Resend free daily quota). notable_events() decides which lines are
+# worth emailing. These are pure-function tests — no async, no fixtures.
+#
+# The literals below are copied VERBATIM from app/worker/reconciler.py. A
+# prefix typo in NOTABLE_EVENT_PREFIXES silently drops a real deletion from
+# the operator's inbox, which is the whole failure mode this plan guards
+# against, so the strings must match production exactly.
+
+
+def test_notable_events_keeps_all_deletion_shapes():
+    """All three deletion shapes reach email. Literals from reconciler.py:345
+    (trash walk), :952 (orphan_sweep, Nirvana side missing) and :973
+    (orphan_sweep, Zoho side missing)."""
+    from app.core.notifications import notable_events
+
+    events = [
+        "deleted Zoho Z1 <- Nirvana N1 moved to trash",
+        "deleted Nirvana N1 <- Zoho Z1 missing/reassigned",
+        "deleted Zoho Z1 <- Nirvana N1 missing",
+    ]
+    assert notable_events(events) == events
+
+
+def test_notable_events_keeps_both_error_shapes():
+    """A per-task poll failure and both failed-delete shapes reach email —
+    one bad task must never hide behind a silent cycle. Literals from
+    reconciler.py:460, :961 and :982."""
+    from app.core.notifications import notable_events
+
+    events = [
+        "ERROR on Nirvana N1: boom",
+        "FAILED to delete Nirvana N1: boom",
+        "FAILED to delete Zoho Z1: boom",
+    ]
+    assert notable_events(events) == events
+
+
+def test_notable_events_drops_routine_and_prealert_lines():
+    """Routine syncs and the first-cycle pre-alert are log-only.
+
+    `first-cycle candidate` is deliberately silenced: the two-cycle guarantee
+    means it either becomes a deletion (which IS emailed) or resets, so
+    nothing is lost — and it was a large share of the flood."""
+    from app.core.notifications import notable_events
+
+    events = [
+        "updated Zoho Z1 <- Nirvana N1",
+        "completed Zoho Z1 <- Nirvana N1",
+        "first-cycle candidate Zoho Z1 (provider=nirvana, required_cycles=2)",
+    ]
+    assert notable_events(events) == []
+
+
+def test_notable_events_empty_input():
+    """An empty cycle stays empty — send_cycle_summary's cycle_summary_empty
+    heartbeat guard is what fires, not a mute."""
+    from app.core.notifications import notable_events
+
+    assert notable_events([]) == []
+
+
+def test_notable_events_mixed_list_preserves_order():
+    """A mixed cycle keeps its notable lines VERBATIM and in their original
+    relative order — the email body must read as a chronological account of
+    what the cycle deleted or broke."""
+    from app.core.notifications import notable_events
+
+    events = [
+        "updated Zoho Z1 <- Nirvana N1",
+        "first-cycle candidate Zoho Z2 (provider=nirvana, required_cycles=2)",
+        "deleted Zoho Z3 <- Nirvana N3 moved to trash",
+        "completed Zoho Z4 <- Nirvana N4",
+        "ERROR on Nirvana N5: boom",
+        "FAILED to delete Zoho Z6: boom",
+    ]
+    assert notable_events(events) == [
+        "deleted Zoho Z3 <- Nirvana N3 moved to trash",
+        "ERROR on Nirvana N5: boom",
+        "FAILED to delete Zoho Z6: boom",
+    ]
