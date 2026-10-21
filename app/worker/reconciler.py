@@ -442,6 +442,25 @@ async def _process_nirvana_task(
     )
 
 
+async def _process_one(
+    raw_task: dict,
+    ctx: dict,
+    *,
+    is_trashed: bool,
+) -> list[str]:
+    """Run _process_nirvana_task for one task, converting any exception into
+    an event line. One bad task must never abort the remaining tasks in a
+    200-row walk — the sweep would then look clean while silently having
+    done nothing."""
+    nirvana_id = str(raw_task.get("id"))
+    try:
+        event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=is_trashed)
+    except Exception as exc:
+        log.error("nirvana_poll_sweep_task_failed", nirvana_id=nirvana_id, error=str(exc))
+        return [f"ERROR on Nirvana {nirvana_id}: {exc}"]
+    return [event] if event is not None else []
+
+
 async def nirvana_poll_sweep(ctx: dict) -> None:
     """Nirvana has no webhook equivalent (D-09) — this cron is the ONLY signal for
     Nirvana-side changes. Always registered (Plan 07); no-ops when TASK_PROVIDER
@@ -544,23 +563,34 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
 
     events: list[str] = []
     for raw_task in tasks:
-        event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=False)
-        if event is not None:
-            events.append(event)
+        events.extend(await _process_one(raw_task, ctx, is_trashed=False))
     for raw_task in trashed_only:
-        event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=True)
-        if event is not None:
-            events.append(event)
+        events.extend(await _process_one(raw_task, ctx, is_trashed=True))
 
     async with session_factory() as session:
         await upsert_kv(session, KV_NIRVANA_POLL_LAST_RUN, datetime.now(timezone.utc).isoformat())
         await session.commit()
 
+    # ONE email per poll cycle. Called on every cycle including empty
+    # ones — send_cycle_summary stays silent when `events` is empty and
+    # logs a heartbeat instead, which is cheaper than branching here.
+    await send_cycle_summary(
+        "nirvana_poll_sweep",
+        events,
+        f"[zts] nirvana_poll_sweep: {len(events)} event(s)",
+    )
+
+    # `enqueued` keeps its original meaning (decision lines that resulted in
+    # a sync_task enqueue) for log-grep continuity across plan versions;
+    # `events` counts ALL accumulated lines (enqueues + trash deletes +
+    # ERROR rows), which is what `send_cycle_summary` reports to the user.
+    enqueued = sum(1 for e in events if e.startswith(("updated Zoho", "completed Zoho")))
     log.info(
         "nirvana_poll_sweep_complete",
         task_count=len(tasks),
         trashed_count=len(trashed_only),
-        enqueued=len(events),
+        enqueued=enqueued,
+        events=len(events),
     )
 
 
