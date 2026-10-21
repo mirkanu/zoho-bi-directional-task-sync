@@ -4,13 +4,13 @@ milestone: v1.1
 milestone_name: Nirvana Provider
 current_phase: 10
 status: active
-last_updated: "2026-10-21T13:46:00.000Z"
+last_updated: "2026-10-21T14:05:00.000Z"
 progress:
   total_phases: 2
   completed_phases: 1
   total_plans: 15
-  completed_plans: 12
-  percent: 80
+  completed_plans: 13
+  percent: 87
 ---
 
 # Project State: zoho-todoist-sync
@@ -28,6 +28,14 @@ Phase 9 is informed by three validated spikes in `.planning/spikes/` (001-003): 
 
 - Phase 9 added: Nirvana TaskProvider — replace Todoist with Nirvana as the sync target behind a TaskProvider abstraction, based on validated spikes 001-003
 - Phase 10 added: Nirvana-initiated sync + notification batching — close the propagation asymmetry hidden by the 2026-10-21 live test (Nirvana creates → Zoho gets it) and stop the per-row email flood that produced 76 deletion emails on 2026-10-20. 8 plans; depends on Phase 9 + quick tasks 261020-ljh and 261021-fix-e2e.
+
+### Two delete paths now exist — and only one of them has a kill-switch
+
+`ZTS_DISABLE_ORPHAN_SWEEP` guards **only** `orphan_sweep()`. It does **not** reach `nirvana_poll_sweep`'s trash walk, so plan 10-03 added a second, distinct switch: `ZTS_DISABLE_TRASH_DELETE` (default **true** = disabled). Until an operator sets it to false, a Nirvana task moved to trash is logged as `nirvana_trash_delete_disabled` and left completely untouched. Plan 10-08 is the plan that lifts it, and it must lift BOTH switches.
+
+Direction 6 is now authoritative in code: a linked Nirvana task in the `state="trash"` walk deletes its Zoho twin, drops the `sync_state` row, and writes `SyncEvent(action='trash')`. The exception is trash + `done=True` — Nirvana auto-trashes on completion, so those get a terminal Zoho Status instead of a deletion. A Redis-backed ordering guard (`zts:processed:{provider}:{id}`, 30-min TTL, fails open) stops `orphan_sweep` and the poll from both acting on the same row in the same cycle.
+
+**Live trash inventory triaged 2026-10-21 (Plan 10-08 gate item (c), satisfied):** 8 Zoho-tagged trashed Nirvana tasks — 5 completed (→ terminal Status), 3 hand-trashed (2 E2E leftovers + `mgt: should we offer trial? Austar`). Only 2 of the 8 have a `sync_state` row and both are `done=True`, so lifting the switch today would delete **zero** Zoho tasks.
 
 ### Quick Tasks Completed
 
