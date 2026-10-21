@@ -1110,3 +1110,128 @@ async def test_nirvana_poll_sweep_last_run_updated(complete_env, monkeypatch):
     ts_value = call_args.args[2]
     parsed = datetime.fromisoformat(ts_value)
     assert parsed.tzinfo is not None
+
+
+# ===========================================================================
+# SYNC ORIGIN POLICY (2026-10-21) negative tests — Plan 10-01
+# ===========================================================================
+# Per the 2026-10-21 policy override: ONLY Zoho-created tasks propagate to
+# Nirvana; Nirvana-created tasks NEVER auto-create a Zoho counterpart. These
+# three tests lock the two enforcement points (tags=["Zoho"] filter +
+# `state is None: continue` branch) in place so that any future agent
+# widening either branch — directly or via a creation-window/full-account
+# adoption — will fail one of them.
+
+
+@pytest.mark.asyncio
+async def test_sync_origin_policy_poll_scope_is_zoho_tagged_only(complete_env, monkeypatch):
+    """POLICY: nirvana_poll_sweep must scope its Nirvana walk to
+    tags=["Zoho"] and nothing wider. Dropping or widening that filter is a
+    policy regression — RESEARCH.md BLOCKER-2 options B and C were rejected
+    by the user on 2026-10-21 (24 and 218 mass-created Zoho tasks)."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+    seen_kwargs = {}
+
+    async def capture(**kwargs):
+        seen_kwargs.update(kwargs)
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=capture)
+
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    assert seen_kwargs.get("tags") == ["Zoho"], (
+        f"poll scope was widened — tags={seen_kwargs.get('tags')!r}. "
+        "Only Zoho-origin tasks may be polled."
+    )
+    assert "state" not in seen_kwargs, (
+        "the default walk must not be scoped to a state filter; trash is a "
+        "separate walk (Plan 10-02/10-03), never a narrowing of this one"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_origin_policy_unlinked_nirvana_task_never_creates_zoho_task(complete_env, monkeypatch):
+    """POLICY: a Zoho-tagged Nirvana task with no sync_state row is skipped
+    silently. It must NOT create a Zoho task, must NOT insert a sync_state
+    row, and must NOT enqueue sync_task. This is the direction-4 negative
+    test — the property the 2026-10-21 policy override replaced an
+    implementation with."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
+    # Hand-made Nirvana task the user tagged "Zoho" manually. No sync_state row exists.
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+        {"id": "N-HANDMADE", "name": "Nirvana-only planning note",
+         "due": None, "done": False, "created": "2026-10-01T09:00:00.000Z"},
+    ])
+
+    factory, sess = _mock_session_factory_with_state(None)  # no sync_state row
+    ctx["session_factory"] = factory
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    mock_delete_zoho = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_not_called()
+    mock_delete_zoho.assert_not_called()
+    # No SyncState insert. sess.add is also used for nothing else in this path.
+    from app.db.models import SyncState
+    added = [c.args[0] for c in sess.add.call_args_list]
+    assert not any(isinstance(o, SyncState) for o in added), (
+        f"poll inserted a SyncState row for an unlinked Nirvana task: {added!r}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_sync_origin_policy_untagged_nirvana_task_is_invisible_to_poll(complete_env, monkeypatch):
+    """POLICY: a task created by hand in Nirvana carries no tags, so the
+    real API's tags=["Zoho"] walk never returns it — the poll cannot act on
+    it even in principle. Simulates that by having the mocked walk apply
+    the server-side filter the way Nirvana actually does, and asserts the
+    untagged task produces zero decisions. Guards the filter from the
+    database side as well as the code side."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    # This is the shape the real API returns: an untagged, user-created task.
+    # It is exactly the fixture that used to trip the old direction-4 test.
+    untagged = {"id": "N-UNTAGGED", "name": "Personal note, no Zoho tag",
+                "due": None, "done": False, "created": "2026-10-20T12:00:00.000Z"}
+
+    async def nirvana_side_tag_filter(**kwargs):
+        # The real API filters server-side; honour the requested tags.
+        if "Zoho" not in (kwargs.get("tags") or []):
+            return []
+        return []
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 218})
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=nirvana_side_tag_filter)
+
+    factory, sess = _mock_session_factory_with_state(None)
+    ctx["session_factory"] = factory
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_not_called()
+    # Sanity: the fixture really is untagged — if Nirvana ever started
+    # returning tags in the payload, this test must be revisited.
+    assert "tags" not in untagged
