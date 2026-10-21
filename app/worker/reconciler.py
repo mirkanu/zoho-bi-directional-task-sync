@@ -10,7 +10,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.hash import canonical_hash
 from app.core.logging import get_logger
-from app.core.notifications import send_deletion_notification
+from app.core.notifications import send_cycle_summary
 from app.db.models import SyncEvent, SyncState
 from app.nirvana.client import NirvanaAPIError, NirvanaNotFoundError, NirvanaRateLimitError
 from app.nirvana.normalise import nirvana_task_to_normalised
@@ -488,131 +488,148 @@ async def orphan_sweep(ctx: dict) -> None:
     # been caught here within one sweep instead of two.
     first_cycle_count = 0
     matched_provider_first_cycle_count = 0
+    events: list[str] = []
 
-    for state in rows:
-        zoho_missing = False
-        todoist_missing = False
-        external_task = None
-        zoho_data: dict | None = None
-
-        # Safeguard: longer confirm cycle for mixed-provider rows. The active
-        # provider might not have a fresh client warm for the inactive
-        # provider's API (different auth flow, different rate limit) and the
-        # historical failure mode here has been "wrong client always 404s,
-        # counters tick, next cycle deletes". Forcing an extra confirmation
-        # cycle for those rows is a cheap defence.
-        try:
-            is_mixed_provider = state.provider != settings.task_provider
-        except Exception:
-            is_mixed_provider = False
-        required_cycles = (
-            settings.zts_orphan_mixed_provider_confirm_cycles
-            if is_mixed_provider
-            else 2
-        )
-
-        # ------------------------------------------------------------------
-        # Zoho check: existence + ownership (EDGE-1 reassignment detection)
-        # ------------------------------------------------------------------
-        try:
-            response = await zoho_client.get_task(state.zoho_task_id)
-            data = (response.get("data") or [{}])[0]
-            zoho_data = data
-            owner_raw = (data.get("Owner") or {}).get("id", "")
-            # V5 input validation: ensure str before comparison (T-7-07)
-            if not isinstance(owner_raw, str):
-                owner_raw = str(owner_raw) if owner_raw is not None else ""
-            if owner_raw != settings.zoho_user_id:
-                zoho_missing = True  # EDGE-1: reassignment treated as missing
+    try:
+        for state in rows:
+            zoho_missing = False
+            todoist_missing = False
+            external_task = None
+            zoho_data: dict | None = None
+    
+            # Safeguard: longer confirm cycle for mixed-provider rows. The active
+            # provider might not have a fresh client warm for the inactive
+            # provider's API (different auth flow, different rate limit) and the
+            # historical failure mode here has been "wrong client always 404s,
+            # counters tick, next cycle deletes". Forcing an extra confirmation
+            # cycle for those rows is a cheap defence.
+            try:
+                is_mixed_provider = state.provider != settings.task_provider
+            except Exception:
+                is_mixed_provider = False
+            required_cycles = (
+                settings.zts_orphan_mixed_provider_confirm_cycles
+                if is_mixed_provider
+                else 2
+            )
+    
+            # ------------------------------------------------------------------
+            # Zoho check: existence + ownership (EDGE-1 reassignment detection)
+            # ------------------------------------------------------------------
+            try:
+                response = await zoho_client.get_task(state.zoho_task_id)
+                data = (response.get("data") or [{}])[0]
+                zoho_data = data
+                owner_raw = (data.get("Owner") or {}).get("id", "")
+                # V5 input validation: ensure str before comparison (T-7-07)
+                if not isinstance(owner_raw, str):
+                    owner_raw = str(owner_raw) if owner_raw is not None else ""
+                if owner_raw != settings.zoho_user_id:
+                    zoho_missing = True  # EDGE-1: reassignment treated as missing
+                    log.warning(
+                        "orphan_sweep_zoho_reassigned",
+                        zoho_task_id=state.zoho_task_id,
+                        new_owner=owner_raw,
+                    )
+            except ZohoNotFoundError:
+                zoho_missing = True
+            except (ZohoRateLimitError, ZohoAPIError) as exc:
                 log.warning(
-                    "orphan_sweep_zoho_reassigned",
+                    "orphan_sweep_zoho_api_error",
                     zoho_task_id=state.zoho_task_id,
-                    new_owner=owner_raw,
+                    error=str(exc),
                 )
-        except ZohoNotFoundError:
-            zoho_missing = True
-        except (ZohoRateLimitError, ZohoAPIError) as exc:
-            log.warning(
-                "orphan_sweep_zoho_api_error",
-                zoho_task_id=state.zoho_task_id,
-                error=str(exc),
-            )
-            continue  # SKIP — do not count as 404; retry next sweep
-
-        # ------------------------------------------------------------------
-        # External (Todoist/Nirvana) check: existence
-        # ------------------------------------------------------------------
-        provider_client = _provider_client_for_row(ctx, state.provider)
-        try:
-            external_task = await provider_client.fetch(state.external_task_id)
-        except (TodoistNotFoundError, NirvanaNotFoundError):
-            todoist_missing = True
-        except (TodoistRateLimitError, TodoistAPIError, NirvanaRateLimitError, NirvanaAPIError) as exc:
-            log.warning(
-                "orphan_sweep_external_api_error",
-                external_task_id=state.external_task_id,
-                error=str(exc),
-            )
-            continue  # SKIP — do not count as 404; retry next sweep
-
-        # ------------------------------------------------------------------
-        # Healthy path: both sides present
-        # ------------------------------------------------------------------
-        if not zoho_missing and not todoist_missing:
-            # Recovery: reset orphan_check_count if it was elevated
-            if state.orphan_check_count > 0:
+                continue  # SKIP — do not count as 404; retry next sweep
+    
+            # ------------------------------------------------------------------
+            # External (Todoist/Nirvana) check: existence
+            # ------------------------------------------------------------------
+            provider_client = _provider_client_for_row(ctx, state.provider)
+            try:
+                external_task = await provider_client.fetch(state.external_task_id)
+            except (TodoistNotFoundError, NirvanaNotFoundError):
+                todoist_missing = True
+            except (TodoistRateLimitError, TodoistAPIError, NirvanaRateLimitError, NirvanaAPIError) as exc:
+                log.warning(
+                    "orphan_sweep_external_api_error",
+                    external_task_id=state.external_task_id,
+                    error=str(exc),
+                )
+                continue  # SKIP — do not count as 404; retry next sweep
+    
+            # ------------------------------------------------------------------
+            # Healthy path: both sides present
+            # ------------------------------------------------------------------
+            if not zoho_missing and not todoist_missing:
+                # Recovery: reset orphan_check_count if it was elevated
+                if state.orphan_check_count > 0:
+                    async with session_factory() as sess:
+                        async with sess.begin():
+                            locked = await sess.get(SyncState, state.zoho_task_id)
+                            if locked is not None:
+                                locked.orphan_check_count = 0
+    
+                # Drift detection: if Zoho hash has diverged from last_hash, re-enqueue sync.
+                # `data` is in scope from the Zoho fetch try-block above.
+                zoho_norm = zoho_record_to_normalised(data, settings.zoho_terminal_statuses_list)
+                zoho_hash = canonical_hash(zoho_norm)
+                if zoho_hash != state.last_hash:
+                    log.warning(
+                        "orphan_sweep_drift_detected",
+                        zoho_task_id=state.zoho_task_id,
+                        stored_hash_prefix=state.last_hash[:8] if state.last_hash else "None",
+                        current_hash_prefix=zoho_hash[:8],
+                    )
+                    await enqueue_sync(
+                        ctx["redis"],
+                        state.zoho_task_id,
+                        defer_secs=0,
+                        source="orphan_drift",
+                    )
+                continue
+    
+            # ------------------------------------------------------------------
+            # Two-cycle confirmation (EDGE-5): first detection — increment counter
+            # ------------------------------------------------------------------
+            if state.orphan_check_count < required_cycles - 1:
+                log.warning(
+                    "orphan_first_cycle",
+                    zoho_task_id=state.zoho_task_id,
+                    zoho_missing=zoho_missing,
+                    todoist_missing=todoist_missing,
+                    provider=state.provider,
+                    active_provider=settings.task_provider,
+                    required_cycles=required_cycles,
+                )
                 async with session_factory() as sess:
                     async with sess.begin():
                         locked = await sess.get(SyncState, state.zoho_task_id)
                         if locked is not None:
-                            locked.orphan_check_count = 0
-
-            # Drift detection: if Zoho hash has diverged from last_hash, re-enqueue sync.
-            # `data` is in scope from the Zoho fetch try-block above.
-            zoho_norm = zoho_record_to_normalised(data, settings.zoho_terminal_statuses_list)
-            zoho_hash = canonical_hash(zoho_norm)
-            if zoho_hash != state.last_hash:
-                log.warning(
-                    "orphan_sweep_drift_detected",
-                    zoho_task_id=state.zoho_task_id,
-                    stored_hash_prefix=state.last_hash[:8] if state.last_hash else "None",
-                    current_hash_prefix=zoho_hash[:8],
+                            locked.orphan_check_count += 1
+                first_cycle_count += 1
+                if not is_mixed_provider:
+                    matched_provider_first_cycle_count += 1
+                events.append(
+                    f"first-cycle candidate Zoho {state.zoho_task_id} "
+                    f"(provider={state.provider}, required_cycles={required_cycles})"
                 )
-                await enqueue_sync(
-                    ctx["redis"],
-                    state.zoho_task_id,
-                    defer_secs=0,
-                    source="orphan_drift",
-                )
-            continue
-
-        # ------------------------------------------------------------------
-        # Two-cycle confirmation (EDGE-5): first detection — increment counter
-        # ------------------------------------------------------------------
-        if state.orphan_check_count < required_cycles - 1:
-            log.warning(
-                "orphan_first_cycle",
-                zoho_task_id=state.zoho_task_id,
-                zoho_missing=zoho_missing,
-                todoist_missing=todoist_missing,
-                provider=state.provider,
-                active_provider=settings.task_provider,
-                required_cycles=required_cycles,
+                continue
+    
+            # Second consecutive detection → orphan confirmed; handle it
+            await _handle_orphan(
+                state, zoho_missing, todoist_missing, ctx,
+                todoist_task=external_task, zoho_data=zoho_data,
+                events=events,
             )
-            async with session_factory() as sess:
-                async with sess.begin():
-                    locked = await sess.get(SyncState, state.zoho_task_id)
-                    if locked is not None:
-                        locked.orphan_check_count += 1
-            first_cycle_count += 1
-            if not is_mixed_provider:
-                matched_provider_first_cycle_count += 1
-            continue
-
-        # Second consecutive detection → orphan confirmed; handle it
-        await _handle_orphan(
-            state, zoho_missing, todoist_missing, ctx,
-            todoist_task=external_task, zoho_data=zoho_data,
+    finally:
+        # ONE email per cycle, success or failure. A mid-loop exception
+        # must still report the work already done — that is precisely the
+        # moment the operator most needs to see it. send_cycle_summary
+        # never raises and is silent when `events` is empty (EDGE-6).
+        await send_cycle_summary(
+            "orphan_sweep",
+            events,
+            f"[zts] orphan_sweep: {len(events)} event(s)",
         )
 
     # ------------------------------------------------------------------
@@ -657,12 +674,21 @@ async def _handle_orphan(
     ctx: dict,
     todoist_task: Any = None,
     zoho_data: dict | None = None,
+    events: list[str] | None = None,
 ) -> None:
-    """Delete the live counterpart of a confirmed orphan pair, send notification,
-    delete the sync_state row, and log a SyncEvent. EDGE-1, EDGE-2, EDGE-6.
+    """Delete the live counterpart of a confirmed orphan pair, drop the
+    sync_state row, and log a SyncEvent. EDGE-1, EDGE-2, EDGE-6.
 
-    Note: task_provider.delete() and delete_zoho_task already send Resend notifications
-    internally (EDGE-6). No double-notification here.
+    Per-row email is SUPPRESSED here (notify=False on both deletes): the
+    2026-10-20 incident turned 76 rows into 76 individual Resend emails in
+    five minutes. Each decision is appended to `events` instead, and
+    `orphan_sweep` emits ONE `send_cycle_summary` for the whole cycle.
+    `events=None` means no accumulation wanted — every caller except
+    `orphan_sweep` keeps the same signature.
+
+    Failed deletes are recorded as FAILED entries in `events`, not as
+    "completed" — a swallowed delete must not look like a successful one
+    in the cycle summary the operator reads.
     """
     session_factory = ctx["session_factory"]
 
@@ -675,13 +701,20 @@ async def _handle_orphan(
         task_name = getattr(todoist_task, "title", None) if todoist_task is not None else None
         try:
             provider_client = _provider_client_for_row(ctx, state.provider)
-            await provider_client.delete(state.external_task_id, task_name=task_name)
+            await provider_client.delete(state.external_task_id, task_name=task_name, notify=False)
+            if events is not None:
+                events.append(
+                    f"deleted Nirvana {state.external_task_id} "
+                    f"<- Zoho {state.zoho_task_id} missing/reassigned"
+                )
         except Exception as exc:
             log.error(
                 "orphan_external_delete_failed",
                 external_task_id=state.external_task_id,
                 error=str(exc),
             )
+            if events is not None:
+                events.append(f"FAILED to delete Nirvana {state.external_task_id}: {exc}")
 
     if todoist_missing:
         # Todoist task gone (EDGE-2) → delete Zoho counterpart
@@ -689,13 +722,20 @@ async def _handle_orphan(
         task_name = (zoho_data or {}).get("Subject")
         try:
             access_token = token_state["access_token"]
-            await delete_zoho_task(state.zoho_task_id, access_token, task_name=task_name)
+            await delete_zoho_task(state.zoho_task_id, access_token, task_name=task_name, notify=False)
+            if events is not None:
+                events.append(
+                    f"deleted Zoho {state.zoho_task_id} "
+                    f"<- Nirvana {state.external_task_id} missing"
+                )
         except Exception as exc:
             log.error(
                 "orphan_zoho_delete_failed",
                 zoho_task_id=state.zoho_task_id,
                 error=str(exc),
             )
+            if events is not None:
+                events.append(f"FAILED to delete Zoho {state.zoho_task_id}: {exc}")
 
     # Delete sync_state row + log SyncEvent in a single transaction
     async with session_factory() as session:
