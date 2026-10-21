@@ -74,7 +74,7 @@ Plans:
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 10-03-PLAN.md — Nirvana → Zoho DELETE hardening: verify trash-edge, ensure linked rows are not orphaned
-- [ ] 10-05-PLAN.md — Refactor `orphan_sweep` to use `send_cycle_summary` (one email per cycle, table of decisions)
+- [x] 10-05-PLAN.md — Refactor `orphan_sweep` to use `send_cycle_summary` (one email per cycle, table of decisions)
 
 **Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 10-06-PLAN.md — Refactor `nirvana_poll_sweep` to use `send_cycle_summary` (one email per cycle, table of events)
