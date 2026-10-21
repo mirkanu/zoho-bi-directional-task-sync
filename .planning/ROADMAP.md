@@ -57,7 +57,7 @@ Phases execute in numeric order: 1 → 2 → ... → 8 → 9
   1. A Nirvana task created with no matching `sync_state` row is detected by `nirvana_poll_sweep`, gets a fresh Zoho task created, and both sides are linked via `sync_state` (zoho_task_id ↔ external_task_id ↔ provider='nirvana').
   2. A Nirvana task marked `done=True` propagates to Zoho as a terminal Status update (e.g. `Completed`), via the same loop-prevention-hash path used for ordinary updates.
   3. A Nirvana task moved to `state='trash'` deletes the linked Zoho task (verifies the existing path on rows that have a `sync_state` row; hardens the trash-edge for recently-completed tasks).
-  4. `app/core/notifications.py` exposes a `send_cycle_summary(channel, lines, subject)` helper that fires ONE Resend email + ONE Telegram alert per call — accumulating rows during a cycle and emitting one batched email at the end.
+  4. `app/core/notifications.py` exposes a `send_cycle_summary(channel, lines, subject)` helper that fires ONE Resend email per call (Telegram half of SC-4 dropped per 2026-10-21 user decision — worker container has no route to host-level dashboard) — accumulating rows during a cycle and emitting one batched email at the end.
   5. `app/worker/reconciler.py::orphan_sweep` collects every per-row deletion into one cycle-summary call, replacing the per-row `send_deletion_notification` invocations.
   6. `app/worker/reconciler.py::nirvana_poll_sweep` does the same — one cycle-summary email per sweep instead of per-row.
   7. `./scripts/run_live_e2e.sh` exits 0 against the live Hetzner infra, ending with `=== ALL 7 DIRECTION TESTS PASSED ===`.
@@ -70,7 +70,7 @@ Plans:
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 10-02-PLAN.md — Nirvana → Zoho COMPLETE: sweep-driven Zoho terminal Status update when Nirvana's `done=True` and Zoho's Status is not already terminal
-- [ ] 10-04-PLAN.md — `send_cycle_summary` notification helper in `app/core/notifications.py` (Resend + Telegram)
+- [x] 10-04-PLAN.md — `send_cycle_summary` notification helper in `app/core/notifications.py` (Resend only; Telegram half dropped per 2026-10-21 user decision)
 
 **Wave 3** *(blocked on Wave 2 completion)*
 - [ ] 10-03-PLAN.md — Nirvana → Zoho DELETE hardening: verify trash-edge, ensure linked rows are not orphaned
