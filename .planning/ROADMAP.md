@@ -77,7 +77,7 @@ Plans:
 - [x] 10-05-PLAN.md — Refactor `orphan_sweep` to use `send_cycle_summary` (one email per cycle, table of decisions)
 
 **Wave 4** *(blocked on Wave 3 completion)*
-- [ ] 10-06-PLAN.md — Refactor `nirvana_poll_sweep` to use `send_cycle_summary` (one email per cycle, table of events)
+- [x] 10-06-PLAN.md — Refactor `nirvana_poll_sweep` to use `send_cycle_summary` (one email per cycle, table of events)
 
 **Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 10-07-PLAN.md — Extend `scripts/e2e_nirvana_test.py` directions 4-7 to match the new production paths; run wrapper green
