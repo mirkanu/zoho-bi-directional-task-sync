@@ -206,6 +206,25 @@ async def test_delete_todoist_task_non_404_error_raises(complete_env, monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_delete_todoist_task_notify_false_sends_no_email(complete_env, monkeypatch):
+    """notify=False suppresses the per-row email; the SDK delete_task still runs."""
+    mock_api = AsyncMock()
+    mock_api.delete_task = AsyncMock(return_value=True)
+    sent = []
+
+    async def fake(params):
+        sent.append(params)
+
+    monkeypatch.setattr("resend.Emails.send_async", fake)
+    monkeypatch.setattr(resend, "api_key", "re_test_key")
+
+    await delete_todoist_task("T1", todoist_api=mock_api, notify=False)
+
+    mock_api.delete_task.assert_awaited_once()
+    assert len(sent) == 0
+
+
+@pytest.mark.asyncio
 async def test_create_todoist_task_idempotency_same_inputs(complete_env):
     """Idempotency: writer does NOT cache/dedup internally; caller is responsible via sync_state."""
     mock_api = AsyncMock()

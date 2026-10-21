@@ -75,13 +75,17 @@ def _healthy_todoist_task():
 def _common_orphan_patches(monkeypatch):
     mock_delete_todoist = AsyncMock()
     mock_delete_zoho = AsyncMock()
-    mock_send_notification = AsyncMock()
+    mock_cycle_summary = AsyncMock()
     mock_upsert = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
-    monkeypatch.setattr("app.worker.reconciler.send_deletion_notification", mock_send_notification)
+    # Was: monkeypatch.setattr("app.worker.reconciler.send_deletion_notification", ...)
+    # — that symbol has zero call sites in reconciler.py, so the patch
+    # intercepted nothing and every assertion against it was vacuous.
+    # The real per-cycle notification is send_cycle_summary.
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_cycle_summary)
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", mock_upsert)
-    return mock_delete_todoist, mock_delete_zoho, mock_send_notification, mock_upsert
+    return mock_delete_todoist, mock_delete_zoho, mock_cycle_summary, mock_upsert
 
 
 @pytest.fixture

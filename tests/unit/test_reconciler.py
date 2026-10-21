@@ -493,13 +493,17 @@ def _common_orphan_patches(monkeypatch):
     """Apply standard monkeypatches for orphan_sweep tests. Returns the mocks."""
     mock_delete_todoist = AsyncMock()
     mock_delete_zoho = AsyncMock()
-    mock_send_notification = AsyncMock()
+    mock_cycle_summary = AsyncMock()
     mock_upsert = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
-    monkeypatch.setattr("app.worker.reconciler.send_deletion_notification", mock_send_notification)
+    # Was: monkeypatch.setattr("app.worker.reconciler.send_deletion_notification", ...)
+    # — that symbol has zero call sites in reconciler.py, so the patch
+    # intercepted nothing and every assertion against it was vacuous.
+    # The real per-cycle notification is send_cycle_summary.
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_cycle_summary)
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", mock_upsert)
-    return mock_delete_todoist, mock_delete_zoho, mock_send_notification, mock_upsert
+    return mock_delete_todoist, mock_delete_zoho, mock_cycle_summary, mock_upsert
 
 
 # ===========================================================================
@@ -522,7 +526,7 @@ async def test_orphan_first_cycle(complete_env, monkeypatch):
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoNotFoundError("not found"))
-    mock_delete_todoist, mock_delete_zoho, mock_send_notification, _ = _common_orphan_patches(monkeypatch)
+    mock_delete_todoist, mock_delete_zoho, mock_cycle_summary, _ = _common_orphan_patches(monkeypatch)
 
     await orphan_sweep(ctx)
 
@@ -1425,4 +1429,126 @@ async def test_nirvana_poll_sweep_guard_failure_does_not_swallow_divergence(comp
 
     mock_enqueue.assert_called_once()
     assert mock_enqueue.call_args.args[1] == "Z-DONE"
+
+
+# ===========================================================================
+# Phase 10 Plan 05 — orphan_sweep notification batching (SC-5)
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_emits_one_cycle_summary_for_many_deletes(complete_env, monkeypatch):
+    """SC-5: 5 orphan rows, 5 deletions, exactly ONE summary call. This is
+    the flood fix — the 2026-10-20 incident produced 76 emails."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    rows = [
+        _make_state(zoho_task_id=f"Z{i}", todoist_task_id=f"T{i}", orphan_check_count=1)
+        for i in range(5)
+    ]
+    factory, sess = _mock_session_factory_with_rows(rows)
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        side_effect=lambda zid: _healthy_zoho_response(zid)
+    )
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("gone"))
+
+    _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    # Five rows reached deletion; events list should hold 5 lines (one per row).
+    # The summary must be called EXACTLY once even though 5 deletes fired.
+    from app.worker import reconciler as _recon
+    mock_cycle_summary_obj = _recon.send_cycle_summary
+    assert mock_cycle_summary_obj.await_count == 1
+    channel, events, subject = mock_cycle_summary_obj.call_args.args
+    assert channel == "orphan_sweep"
+    assert len(events) == 5
+    assert "5 event(s)" in subject
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_passes_notify_false_to_zoho_delete(complete_env, monkeypatch):
+    """The per-row email must be suppressed AT THE WRITER, not just at the
+    reconciler — reconciler.py never called send_deletion_notification in
+    the first place (RESEARCH.md LANDMINE 1)."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    state = _make_state(zoho_task_id="Z1", todoist_task_id="T1", orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+    ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z1"))
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("gone"))
+
+    _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    from app.worker import reconciler as _recon
+    mock_delete_zoho = _recon.delete_zoho_task
+    assert mock_delete_zoho.call_args.kwargs.get("notify") is False
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_stays_silent_on_empty_cycle(complete_env, monkeypatch):
+    """Most hours delete nothing. send_cycle_summary is still called once —
+    it decides internally whether to send — so the call count is 1 and the
+    event list is empty."""
+    from app.worker.reconciler import orphan_sweep
+
+    factory, sess = _mock_session_factory_with_rows([])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    from app.worker import reconciler as _recon
+    mock_cycle_summary = _recon.send_cycle_summary
+    mock_cycle_summary.assert_awaited_once()
+    assert mock_cycle_summary.call_args.args[1] == []
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_emits_summary_even_when_loop_raises(complete_env, monkeypatch):
+    """The finally block means a mid-loop explosion still reports the work
+    already done — that is exactly when the operator needs to see it."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    rows = [
+        _make_state(zoho_task_id=f"Z{i}", todoist_task_id=f"T{i}", orphan_check_count=1)
+        for i in range(3)
+    ]
+    factory, sess = _mock_session_factory_with_rows(rows)
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    boom = RuntimeError("db went away")
+    calls = {"n": 0}
+
+    async def flaky_fetch(task_id):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise boom
+        raise TodoistNotFoundError("missing")
+
+    ctx["zoho_client"].get_task = AsyncMock(side_effect=lambda zid: _healthy_zoho_response(zid))
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=flaky_fetch)
+
+    _common_orphan_patches(monkeypatch)
+
+    with pytest.raises(RuntimeError):
+        await orphan_sweep(ctx)
+
+    from app.worker import reconciler as _recon
+    mock_cycle_summary = _recon.send_cycle_summary
+    mock_cycle_summary.assert_awaited_once()
+    assert len(mock_cycle_summary.call_args.args[1]) == 2
 
