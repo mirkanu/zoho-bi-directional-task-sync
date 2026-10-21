@@ -65,11 +65,22 @@ Phases execute in numeric order: 1 → 2 → ... → 8 → 9
 **Plans**: 8 plans
 
 Plans:
+**Wave 1**
 - [ ] 10-01-PLAN.md — Nirvana → Zoho CREATE: extend `nirvana_poll_sweep` so a fresh Nirvana task (no `sync_state` match) creates a linked Zoho task
+
+**Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 10-02-PLAN.md — Nirvana → Zoho COMPLETE: sweep-driven Zoho terminal Status update when Nirvana's `done=True` and Zoho's Status is not already terminal
-- [ ] 10-03-PLAN.md — Nirvana → Zoho DELETE hardening: verify trash-edge, ensure linked rows are not orphaned
 - [ ] 10-04-PLAN.md — `send_cycle_summary` notification helper in `app/core/notifications.py` (Resend + Telegram)
+
+**Wave 3** *(blocked on Wave 2 completion)*
+- [ ] 10-03-PLAN.md — Nirvana → Zoho DELETE hardening: verify trash-edge, ensure linked rows are not orphaned
 - [ ] 10-05-PLAN.md — Refactor `orphan_sweep` to use `send_cycle_summary` (one email per cycle, table of decisions)
+
+**Wave 4** *(blocked on Wave 3 completion)*
 - [ ] 10-06-PLAN.md — Refactor `nirvana_poll_sweep` to use `send_cycle_summary` (one email per cycle, table of events)
+
+**Wave 5** *(blocked on Wave 4 completion)*
 - [ ] 10-07-PLAN.md — Extend `scripts/e2e_nirvana_test.py` directions 4-7 to match the new production paths; run wrapper green
+
+**Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 10-08-PLAN.md — Lift `ZTS_DISABLE_ORPHAN_SWEEP` once 10-07 is green AND a dry-run confirms Nirvana row survives full sweep cycle

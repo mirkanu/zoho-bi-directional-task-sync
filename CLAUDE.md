@@ -2,6 +2,15 @@
 
 Two-way sync between Zoho CRM Tasks (assigned to me) and a Todoist project. Runs as two Hetzner Docker services (`web` + `worker`). No UI.
 
+> ⚠️ **SYNC ORIGIN POLICY — 2026-10-21**
+>
+> **ONLY Zoho-created tasks propagate to Nirvana.** Nirvana-created tasks NEVER auto-create in Zoho counterparts.
+>
+> - Zoho-originated tasks: bidirectional sync with their Nirvana twin. State changes (rename, due, complete, trash) flow both directions.
+> - Nirvana-originated tasks: stay in Nirvana only. The poll's `tags=["Zoho"]` filter and `state is None: continue` branch in `reconciler.py:213-215` implement this rule correctly. Do NOT widen the poll scope or add a Nirvana→Zoho CREATE branch.
+>
+> See `/.claude/projects/-home-services-zoho-todoist-sync/memory/zoho-todoist-sync/sync-origin-policy.md`. State changes on already-linked rows still sync both directions — this policy scopes CREATION, not other actions.
+
 ## Stack
 
 - Python 3.12 + FastAPI + arq + Postgres + Redis on Hetzner VPS (migrated from Railway, 2026-04-25)
