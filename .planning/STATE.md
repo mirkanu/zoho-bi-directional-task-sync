@@ -4,7 +4,7 @@ milestone: v1.1
 milestone_name: Nirvana Provider
 current_phase: 10
 status: active
-last_updated: "2026-10-21T14:37:51.359Z"
+last_updated: "2026-10-21T19:05:00.000Z"
 progress:
   total_phases: 2
   completed_phases: 1
@@ -43,3 +43,4 @@ Direction 6 is now authoritative in code: a linked Nirvana task in the `state="t
 |---|-------------|------|--------|-----------|
 | 261020-ljh | Fix NirvanaClient API parser (groups[].tasks + cursor pagination) + orphan_sweep safeguards (3-cycle for non-active provider, threshold alert, client_data_stale detection). 61 unit tests added/updated; live-network smoke test marked @pytest.mark.live_network for owner to run manually after deploy. | 2026-10-20 | 3d962d7 | [261020-ljh-fix-nirvanaclient-api-parser-add-orphan-](./quick/261020-ljh-fix-nirvanaclient-api-parser-add-orphan-/) |
 | 261021-fix-e2e | Fixed scripts/e2e_nirvana_test.py to detect Nirvana completion via the `done` field (live probe showed `completed=None, done=True`) and walk `state='trash'` to find completed tasks; pre-init `cleanup_zoho_ids_after` to avoid `UnboundLocalError` on early failure. CLAUDE.md honest scope: directions 1-3 pass today (Zoho → Nirvana CREATE/UPDATE/COMPLETE); directions 4-7 (Nirvana → Zoho) test a feature the production sync does not implement — tracked as a follow-up phase. Wrapper `scripts/run_live_e2e.sh` docstring clarified: passing it does NOT justify lifting `ZTS_DISABLE_ORPHAN_SWEEP`. | 2026-10-21 | 5c55298, b1baa32, caf1205 | [261021-fix-e2e-test-nirvana-completion-detection](./quick/261021-fix-e2e-test-nirvana-completion-detection/) |
+| 261021-np0 | **Notification severity filter.** `notable_events()` in `app/core/notifications.py` decides which cycle-summary lines reach email: only deletions, per-task errors and failed deletes. Routine `updated`/`completed` and `first-cycle candidate` lines are log-only. Applied at both `send_cycle_summary` call sites, so `send_cycle_summary` stays dumb and the `enqueued`/`events` structured log still reports the FULL count. Replaced the blunt `ZTS_DISABLE_NOTIFICATIONS` mute, which had silenced deletions and real errors too. 7 tests added (5 pure-function + 2 flood regression guards with control assertions); 2 existing count assertions updated. Suite: 440 passed, only the 2 known env-pollution failures. Mute lifted `true`→`false` **only after** a live in-container probe proved the filter (`cycle_summary_empty channel=probe_filtered` vs `notification_muted channel=probe_unfiltered`). Post-lift: 4 poll cycles + 1 orphan cycle all `cycle_summary_empty`, zero emails sent. Both armed delete switches untouched. | 2026-10-21 | 6237fba, e29c9ae, 31e7660 | [261021-np0-notification-severity-filter](./quick/261021-np0-notification-severity-filter/) |
