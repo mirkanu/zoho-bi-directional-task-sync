@@ -48,7 +48,7 @@ Phases execute in numeric order: 1 → 2 → ... → 8 → 9
 |-------|-----------|-----------------|--------|-----------|
 | 1-8. (see CLAUDE.md) | v1.0 | 8/8 phases | Complete | 2010-05-01 |
 | 9. Nirvana TaskProvider | v1.1 | 0/7 | Complete | 2026-07-25 |
-| 10. Nirvana-initiated sync + notification batching | v1.1 | 0/8 | Not started | - |
+| 10. Nirvana-initiated sync + notification batching | v1.1 | 1/8 | In Progress|  |
 
 #### Phase 10: Nirvana-initiated sync + notification batching
 **Goal**: Close the propagation asymmetry that hid direction 4 from the 2026-10-21 live test (Nirvana creates a task → Zoho gets it too), and stop the per-row notification flood that produced 76 deletion emails in five minutes during the 2026-10-20 incident. Result: Nirvana can initiate any of the 4 task actions and have them land in Zoho; both `orphan_sweep` and `nirvana_poll_sweep` emit one email per cycle, not one per row.
@@ -66,7 +66,7 @@ Phases execute in numeric order: 1 → 2 → ... → 8 → 9
 
 Plans:
 **Wave 1**
-- [ ] 10-01-PLAN.md — Nirvana → Zoho CREATE: extend `nirvana_poll_sweep` so a fresh Nirvana task (no `sync_state` match) creates a linked Zoho task
+- [x] 10-01-PLAN.md — Verify sync-origin policy (replaces "Nirvana → Zoho CREATE" per 2026-10-21 policy override): doc-cite the 2026-10-21 sync-origin policy at the `tags=["Zoho"]` filter and the `state is None: continue` branch of `nirvana_poll_sweep`, and lock both branches with three negative tests. Zero new code paths.
 
 **Wave 2** *(blocked on Wave 1 completion)*
 - [ ] 10-02-PLAN.md — Nirvana → Zoho COMPLETE: sweep-driven Zoho terminal Status update when Nirvana's `done=True` and Zoho's Status is not already terminal
