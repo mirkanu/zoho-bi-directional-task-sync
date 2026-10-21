@@ -54,6 +54,12 @@ POLL_TIMEOUT_S = 60
 # KeyError buried in the sweep's first row iteration.
 POLL_CTX_KEYS = ("redis", "session_factory", "task_provider", "zoho_client")
 
+# orphan_sweep additionally reads BOTH provider clients, because it sweeps
+# every sync_state row regardless of which provider that row belongs to and
+# selects the client per-row via _provider_client_for_row. Omitting them
+# would KeyError on the first todoist row the sweep reaches.
+ORPHAN_CTX_KEYS = POLL_CTX_KEYS + ("todoist_client", "nirvana_client")
+
 
 async def poll_until(coro_factory, *, timeout_s: int = POLL_TIMEOUT_S,
                      interval_s: int = POLL_INTERVAL_S, error_msg: str = ""):
@@ -85,6 +91,48 @@ async def run_poll_once(ctx: dict, *, label: str = "") -> None:
     await nirvana_poll_sweep(ctx)
     if label:
         print(f"  ran nirvana_poll_sweep ({label})", flush=True)
+
+
+async def run_orphan_once(ctx: dict, *, label: str = "") -> None:
+    """Run the REAL production orphan_sweep in-process.
+
+    Same reasoning as run_poll_once: the two-cycle confirmation this
+    exercises is the entire point of direction 7, and waiting out two
+    hourly cron ticks is not viable inside a 600s wrapper.
+
+    The sweep is the real one, over the real sync_state table, so it also
+    walks every non-fixture row. That is intentional and is exactly what
+    the top-of-the-hour cron does anyway — which is the point: once the
+    kill-switch is lifted, this call is the same code that will run
+    unattended. A regression that would mis-detect a live row shows up
+    here rather than at 03:00.
+    """
+    from app.worker.reconciler import orphan_sweep
+
+    missing = [k for k in ORPHAN_CTX_KEYS if k not in ctx]
+    if missing:
+        raise AssertionError(f"orphan ctx is missing keys: {missing!r}")
+    await orphan_sweep(ctx)
+    if label:
+        print(f"  ran orphan_sweep ({label})", flush=True)
+
+
+def _true_when_gone(client, external_id: str):
+    """Return a coroutine resolving True once `client.fetch` 404s.
+
+    Shaped for poll_until, which takes a zero-arg factory. A 204/None
+    from NirvanaClient.fetch means "gone" — same signal the production
+    poll and orphan_sweep read as NirvanaNotFoundError.
+    """
+
+    async def check() -> bool:
+        try:
+            await client.fetch(external_id)
+        except Exception:
+            return True
+        return False
+
+    return check()
 
 
 async def make_zoho_origin_pair(s, redis, sf, zoho_token: str, subject: str) -> tuple[str, str]:
@@ -386,6 +434,18 @@ async def run_e2e() -> int:
         "zoho_client": _poll_zoho_client(zoho_token),
     }
 
+    # orphan_sweep reads the client for EVERY row's own `provider` column,
+    # so it needs both provider clients, not just the active one. The todoist
+    # client is only ever used to check the 58 legacy todoist rows exist —
+    # read-only unless one of them turns out to be an orphan.
+    from app.todoist.client import TodoistClient
+
+    orphan_ctx = {
+        **poll_ctx,
+        "todoist_client": TodoistClient(api_token=s.todoist_api_token),
+        "nirvana_client": nirvana,
+    }
+
     # Every id this run creates — used by the finally block to clean up
     # both the external tasks AND every sync_state row this run wrote.
     # Leaving sync_state residue behind is the direct path to a repeat of
@@ -601,11 +661,11 @@ async def run_e2e() -> int:
         # ZTS_DISABLE_ORPHAN_SWEEP=true (Phase 6's kill-switch, alive since
         # the 2026-10-20 incident), orphan_sweep short-circuits and the
         # Nirvana twin is preserved — the test asserts that preserved state.
-        # Plan 10-08 lifts the switch and the orphan path will eventually
-        # delete the Nirvana row; full D7 verification requires the
-        # 1-2-hour orphan confirmation cadence and is out of scope for
-        # the 600s wrapper. The sync_task arm of the propagation IS
-        # exercised in-process by this run regardless of switch state.
+        # Plan 10-08 lifts the switch; this direction then drives BOTH
+        # confirmation cycles in-process (run_orphan_once) instead of waiting
+        # out two hourly cron ticks, so the real delete path is verified
+        # either way rather than timing out against a cron that will not fire
+        # inside the 600s wrapper.
         # =====================================================================
         step("DIRECTION 7 (Zoho → Nirvana DELETE)")
         d7_zoho_id, d7_nirvana_id = await make_zoho_origin_pair(
@@ -640,17 +700,40 @@ async def run_e2e() -> int:
                 "(ZTS_DISABLE_ORPHAN_SWEEP=true; orphan-sweep is a no-op, plan 10-08 lifts it)"
             )
         else:
-            async def d7_nirvana_gone():
+            # The kill-switch is OFF, so orphan_sweep is armed. Its
+            # two-cycle confirmation is the ONLY path that deletes the
+            # Nirvana twin (sync_task just logs `sync_task_zoho_not_found`
+            # and returns), and on cron that is two hours away. Drive both
+            # cycles in-process — the same way run_poll_once drives the
+            # poll — so this direction verifies the real delete rather than
+            # timing out waiting for a cron that will not tick in time.
+            #
+            # Cycle 1 increments orphan_check_count and logs
+            # `orphan_first_cycle`; cycle 2 confirms and calls
+            # _handle_orphan, which deletes the Nirvana twin and drops the
+            # sync_state row. Asserting the twin is gone AFTER cycle 2 (not
+            # between them) is the actual assertion: a regression that
+            # deletes on the first miss would still pass, which is why the
+            # intermediate fetch below is a hard assert.
+            async def d7_nirvana_present():
                 try:
                     await nirvana.fetch(d7_nirvana_id)
-                    return None
-                except Exception:
                     return True
+                except Exception:
+                    return False
+
+            await run_orphan_once(orphan_ctx, label="direction 7 cycle 1")
+            assert await d7_nirvana_present() is True, (
+                f"Nirvana {d7_nirvana_id} was deleted on the FIRST missing cycle; "
+                "the two-cycle confirmation is the only thing that makes the "
+                "lifted orphan_sweep survivable and it must not be skipped."
+            )
+            await run_orphan_once(orphan_ctx, label="direction 7 cycle 2")
 
             gone = await poll_until(
-                d7_nirvana_gone,
-                timeout_s=60,
-                error_msg=f"Nirvana task {d7_nirvana_id} still exists after Zoho delete",
+                lambda: _true_when_gone(nirvana, d7_nirvana_id),
+                timeout_s=30,
+                error_msg=f"Nirvana task {d7_nirvana_id} still exists after two orphan cycles",
             )
             assert gone is True
             print(f"  OK — Nirvana {d7_nirvana_id} gone after Zoho {d7_zoho_id} delete")
