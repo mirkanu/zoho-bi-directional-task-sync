@@ -183,7 +183,6 @@ async def _process_nirvana_task(
 
     nirvana_id = str(raw_task.get("id"))
     norm = nirvana_task_to_normalised(raw_task)
-    current_hash = canonical_hash(norm)
 
     async with session_factory() as session:
         result = await session.execute(
@@ -198,7 +197,47 @@ async def _process_nirvana_task(
         log.debug("nirvana_poll_sweep_unmatched_task", nirvana_id=nirvana_id)
         return None
 
+    # Quick path: hash matches WITHOUT priority neutralisation. Most cycles
+    # this is the convergent case (Nirvana data unchanged AND Zoho priority is
+    # the default 1, which matches Nirvana's placeholder). Avoids the Zoho
+    # fetch on the happy path.
+    raw_hash = canonical_hash(norm)
+    if state.last_hash == raw_hash:
+        return None
+
+    # Hash diverged. Could be a real Nirvana-side change (title/due/
+    # completion drift) OR just a priority-only mismatch — sync_task always
+    # stores last_hash with zoho's priority neutralised, so a row whose Zoho
+    # priority differs from Nirvana's placeholder 1 will diverge here every
+    # cycle even when Nirvana itself hasn't changed. Fetch Zoho's priority to
+    # neutralise and recheck. Spotted during Plan 10-02 deploy observation:
+    # post-deploy enqueue=27 held steady across cycles instead of converging.
+    try:
+        ctx["zoho_client"].access_token = token_state["access_token"]
+        zoho_resp = await ctx["zoho_client"].get_task(state.zoho_task_id)
+        zoho_record = (zoho_resp.get("data") or [{}])[0]
+        zoho_norm_for_priority = zoho_record_to_normalised(
+            zoho_record, settings.zoho_terminal_statuses_list
+        )
+        zoho_priority = zoho_norm_for_priority.priority
+    except (ZohoAuthError, ZohoNotFoundError, ZohoRateLimitError, ZohoAPIError) as exc:
+        # Fetch failed — fall through with Nirvana's placeholder and enqueue
+        # rather than silently drop the row. Sync_task will resolve.
+        log.warning(
+            "nirvana_poll_sweep_zoho_priority_fetch_failed",
+            zoho_task_id=state.zoho_task_id,
+            error=str(exc),
+        )
+        zoho_priority = norm.priority
+
+    current_hash = canonical_hash(replace(norm, priority=zoho_priority))
     if state.last_hash == current_hash:
+        # Divergence was priority-only; Nirvana itself didn't drift.
+        log.debug(
+            "nirvana_poll_sweep_priority_only_match",
+            zoho_task_id=state.zoho_task_id,
+            nirvana_id=nirvana_id,
+        )
         return None
 
     # ---- IDEMPOTENCE GUARD (direction 5) --------------------------

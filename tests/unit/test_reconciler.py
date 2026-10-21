@@ -946,14 +946,20 @@ class _FakeSettings:
 
 
 def _make_nirvana_ctx():
-    """Build a minimal arq ctx dict for nirvana_poll_sweep."""
+    """Build a minimal arq ctx dict for nirvana_poll_sweep. The default
+    zoho_client.get_task returns a priority=None Zoho record, which
+    normalises to priority=1 — matching Nirvana's placeholder, so the
+    priority-neutralisation path is exercised without diverging from the
+    typical poll fixture."""
     mock_redis = AsyncMock()
     mock_redis.enqueue_job = AsyncMock(return_value=MagicMock())
+    zoho_client = AsyncMock()
+    zoho_client.get_task = AsyncMock(return_value={"data": [{"Priority": None}]})
     return {
         "redis": mock_redis,
         "session_factory": MagicMock(),
         "task_provider": AsyncMock(),
-        "zoho_client": AsyncMock(),
+        "zoho_client": zoho_client,
     }
 
 
@@ -1004,6 +1010,7 @@ async def test_nirvana_poll_sweep_enqueues_on_hash_mismatch(complete_env, monkey
     mock_enqueue = AsyncMock(return_value=MagicMock())
     mock_upsert = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", mock_upsert)
 
