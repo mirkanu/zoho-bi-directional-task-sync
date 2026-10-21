@@ -157,6 +157,56 @@ KV_NIRVANA_POLL_LAST_RUN = "nirvana_poll_sweep_last_run"
 NIRVANA_POLL_PAGE_SIZE = 200  # get_tasks() per-page size (D-04)
 NIRVANA_POLL_MAX_PAGES = 25  # safety cap: 5000 Zoho-tagged tasks, defensive only
 
+# ----------------------------------------------------------------------
+# Ordering guard between nirvana_poll_sweep (every 15 min) and
+# orphan_sweep (hourly). Both fire at :00 and arq runs up to 10 jobs
+# concurrently, so without this the same sync_state row can be acted on
+# twice in the same cycle. 30 minutes comfortably covers the collision
+# window while expiring well before the next hourly orphan_sweep, so this
+# is a same-cycle de-dup and NOT a permanent block.
+# ----------------------------------------------------------------------
+ORPHAN_PROCESSED_KEY_PREFIX = "zts:processed:"
+ORPHAN_PROCESSED_KEY_TTL_SECONDS = 1800
+TRASH_SOURCE = "nirvana_trash"
+
+
+def _processed_key(provider: str, external_task_id: str) -> str:
+    """Redis key naming one sync_state row as 'handled by the poll this cycle'."""
+    return f"{ORPHAN_PROCESSED_KEY_PREFIX}{provider}:{external_task_id}"
+
+
+async def _mark_poll_processed(ctx: dict, provider: str, external_task_id: str) -> None:
+    """Stamp the row so orphan_sweep's _handle_orphan stands down for this
+    cycle. Best-effort: a Redis failure must never block the actual sync —
+    the guard is a de-dup optimisation, not a correctness dependency."""
+    try:
+        await ctx["redis"].set(
+            _processed_key(provider, external_task_id), "1",
+            ex=ORPHAN_PROCESSED_KEY_TTL_SECONDS,
+        )
+    except Exception as exc:
+        log.warning("orphan_processed_stamp_failed", error=str(exc))
+
+
+async def _fetch_zoho_subject(ctx: dict, zoho_task_id: str) -> str | None:
+    """Best-effort Subject lookup, used only to give the deletion email a
+    human-readable name. Returns None on any failure — the delete itself
+    must not depend on it."""
+    try:
+        ctx["zoho_client"].access_token = token_state["access_token"]
+        response = await ctx["zoho_client"].get_task(zoho_task_id)
+        return ((response.get("data") or [{}])[0] or {}).get("Subject")
+    except (ZohoAuthError, ZohoNotFoundError, ZohoRateLimitError, ZohoAPIError) as exc:
+        log.warning(
+            "orphan_subject_lookup_failed", zoho_task_id=zoho_task_id, error=str(exc)
+        )
+        return None
+    except Exception as exc:  # missing ctx key, unexpected shape
+        log.warning(
+            "orphan_subject_lookup_failed", zoho_task_id=zoho_task_id, error=str(exc)
+        )
+        return None
+
 
 async def _process_nirvana_task(
     raw_task: dict,
@@ -176,6 +226,14 @@ async def _process_nirvana_task(
     Sync-origin policy (2026-10-21): an unlinked task is skipped, never
     created in Zoho. See the comment at the `state is None` branch below
     and Plan 10-01.
+
+    DIRECTION 6 (authoritative trash walk): a task that came from the
+    SECOND walk and is NOT done is a deliberate Nirvana delete — its linked
+    Zoho task is deleted and the sync_state row removed here, in ONE pass.
+    This branch replaces the implicit "trashed -> NirvanaNotFoundError ->
+    orphan_sweep's two-cycle missing detector -> deletion" edge, which was
+    the same shape as the 2026-07-28 and 2026-10-20 deletion incidents.
+    Trash must never be left to the orphan path.
     """
     settings = get_settings()
     redis = ctx["redis"]
@@ -196,6 +254,95 @@ async def _process_nirvana_task(
     if state is None:
         log.debug("nirvana_poll_sweep_unmatched_task", nirvana_id=nirvana_id)
         return None
+
+    # ------------------------------------------------------------------
+    # DIRECTION 6 — authoritative trash walk.
+    #
+    # `state` is a QUERY FILTER, not a response field (RESEARCH.md
+    # BLOCKER-3), so a task is only ever seen as trashed because it came
+    # back from the second walk. That makes presence here a positive
+    # signal of a deliberate Nirvana delete — never an inference from
+    # "the other walk didn't return it". This branch REPLACES the implicit
+    # edge (trashed -> NirvanaNotFoundError -> orphan_sweep's two-cycle
+    # "missing" detector -> deletion), so a trashed row is handled here and
+    # ONLY here. That implicit edge is the same shape as the 2026-07-28 (64
+    # tasks) and 2026-10-20 (76 tasks) incidents: a detection failure
+    # converted into a deletion by the two-cycle confirmation.
+    #
+    # EXCEPTION — done AND trashed. Completing a Nirvana task moves it
+    # into trash, so trash alone does not distinguish "deleted" from
+    # "finished". A finished task gets a terminal Status in Zoho
+    # (direction 5); only a trashed-but-not-done task gets deleted.
+    # Deleting on completion would destroy real completed work.
+    # ------------------------------------------------------------------
+    if is_trashed:
+        if norm.is_completed:
+            # Direction 5 owns this row. Stamp it so orphan_sweep stands
+            # down for the rest of the cycle, then fall through to the
+            # normal enqueue path below.
+            await _mark_poll_processed(ctx, state.provider, state.external_task_id)
+            log.info(
+                "nirvana_trash_completed_routed_to_status",
+                zoho_task_id=state.zoho_task_id,
+                nirvana_id=nirvana_id,
+                hint="Nirvana moves completed tasks into trash; routed to direction 5, not deleted.",
+            )
+        else:
+            # Kill-switch for the delete path ITSELF. ZTS_DISABLE_ORPHAN_SWEEP
+            # guards only orphan_sweep() — it does NOT reach this branch — so
+            # without this switch the trash walk would be a live, armed
+            # DELETE against real Zoho CRM records with no env switch able to
+            # stop it. Default is DISABLED (safe); Plan 10-08 lifts it under
+            # the dry-run gate.
+            if settings.zts_disable_trash_delete:
+                # Leave the row completely untouched — no stamp, no delete —
+                # so orphan_sweep's behaviour is unchanged while the switch
+                # is on, and lifting it makes the next poll tick delete.
+                log.warning(
+                    "nirvana_trash_delete_disabled",
+                    zoho_task_id=state.zoho_task_id,
+                    nirvana_id=nirvana_id,
+                    hint="ZTS_DISABLE_TRASH_DELETE is set; the linked Zoho task was NOT deleted.",
+                )
+                return None
+
+            await _mark_poll_processed(ctx, state.provider, state.external_task_id)
+            access_token = token_state["access_token"]
+            zoho_subject = (await _fetch_zoho_subject(ctx, state.zoho_task_id)) or ""
+            # notify=False: the per-row email is suppressed and the decision
+            # travels back as the returned event string, which lands in
+            # nirvana_poll_sweep's `events` accumulator for ONE cycle summary.
+            # notify=True here would re-introduce the per-row flood that
+            # Plan 10-05 removed from orphan_sweep.
+            # delete_zoho_task is idempotent on 404: a twin already gone
+            # (the 2026-10-20 residue rows) is a no-op, not an error.
+            await delete_zoho_task(
+                state.zoho_task_id, access_token,
+                task_name=zoho_subject or None, notify=False,
+            )
+
+            async with session_factory() as session:
+                async with session.begin():
+                    row = await session.get(SyncState, state.zoho_task_id)
+                    if row is not None:
+                        await session.delete(row)
+                    session.add(SyncEvent(
+                        zoho_task_id=state.zoho_task_id,
+                        action="trash",
+                        source=TRASH_SOURCE,
+                        detail={
+                            "external_task_id": nirvana_id,
+                            "provider": state.provider,
+                            "direction": "nirvana_to_zoho_trash",
+                        },
+                    ))
+
+            log.info(
+                "nirvana_to_zoho_trash",
+                zoho_task_id=state.zoho_task_id,
+                nirvana_id=nirvana_id,
+            )
+            return f"deleted Zoho {state.zoho_task_id} <- Nirvana {nirvana_id} moved to trash"
 
     # Quick path: hash matches WITHOUT priority neutralisation. Most cycles
     # this is the convergent case (Nirvana data unchanged AND Zoho priority is
@@ -317,6 +464,11 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     A second paginated walk with state="trash" is required, not optional:
     Nirvana moves completed tasks out of the default state, and `state` is a
     query filter rather than a response field (RESEARCH.md BLOCKER-3).
+
+    Tasks found by the trash walk are AUTHORITATIVE deletes, not "missing"
+    observations — see the DIRECTION 6 branch in _process_nirvana_task. The
+    one exception is a task that is BOTH trashed and done (Nirvana auto-trashes
+    on completion): those route to a terminal Zoho Status, never a deletion.
     """
     settings = get_settings()
     if settings.task_provider != "nirvana":

@@ -942,11 +942,16 @@ async def test_orphan_sweep_last_run_updated(complete_env, monkeypatch):
 
 class _FakeSettings:
     """Minimal stand-in for Settings — nirvana_poll_sweep only reads .task_provider
-    and the completion guard needs .zoho_terminal_statuses_list."""
+    and the completion guard needs .zoho_terminal_statuses_list.
+    `zts_disable_trash_delete` defaults to False here so the direction-6 trash
+    branch actually runs in these tests; the real Settings default is True
+    (kill-switch ON) and the kill-switch itself is pinned by
+    test_nirvana_poll_sweep_respects_trash_delete_kill_switch."""
 
     def __init__(self, task_provider: str) -> None:
         self.task_provider = task_provider
         self.zoho_terminal_statuses_list = ["Completed"]
+        self.zts_disable_trash_delete = False
 
 
 def _make_nirvana_ctx():

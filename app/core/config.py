@@ -44,6 +44,20 @@ class Settings(BaseSettings):
     # extra confirmation for rows that the currently-active client wouldn't
     # normally be looking at.
     zts_orphan_mixed_provider_confirm_cycles: int = 3
+    # Operational kill-switch for the Nirvana-trash -> Zoho DELETE path
+    # (direction 6, the authoritative trash walk in
+    # app.worker.reconciler._process_nirvana_task). Added 2026-10-21
+    # (Phase 10 plan 03).
+    #
+    # ZTS_DISABLE_ORPHAN_SWEEP guards ONLY orphan_sweep(); it does NOT
+    # reach the poll's trash walk. Without its own switch that walk is a
+    # live, armed DELETE against real Zoho CRM records that no env var can
+    # stop. DEFAULT IS TRUE — the trash delete is OFF unless an operator
+    # explicitly sets ZTS_DISABLE_TRASH_DELETE=false. Plan 10-08 lifts it
+    # under its dry-run gate; until then a trashed-but-not-done Nirvana
+    # task is logged (nirvana_trash_delete_disabled) and left completely
+    # untouched, so orphan_sweep's behaviour is unchanged.
+    zts_disable_trash_delete: bool = True
 
     @property
     def zoho_terminal_statuses_list(self) -> list[str]:
