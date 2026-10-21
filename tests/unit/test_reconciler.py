@@ -1845,3 +1845,275 @@ def test_orphan_sweep_guard_expires_within_the_hour():
     cadence is the invariant that keeps it a same-cycle de-dup."""
     from app.worker.reconciler import ORPHAN_PROCESSED_KEY_TTL_SECONDS
     assert 0 < ORPHAN_PROCESSED_KEY_TTL_SECONDS < 3600
+
+
+# ===========================================================================
+# SC-6: nirvana_poll_sweep batching tests (Plan 10-06)
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_emits_one_summary_for_many_decisions(complete_env, monkeypatch):
+    """SC-6: 3 changed tasks across both walks, exactly ONE summary call."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-GONE", "name": "Trashed", "due": None, "done": False}]
+        return [
+            {"id": "N0", "name": "Task 0", "due": None, "done": False},
+            {"id": "N1", "name": "Task 1", "due": None, "done": False},
+        ]
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    def _state_for(nirvana_id):
+        state = MagicMock()
+        state.zoho_task_id = f"Z-{nirvana_id}"
+        state.external_task_id = nirvana_id
+        state.provider = "nirvana"
+        # 'stale' makes the default walk enqueue; 'match' is irrelevant
+        # for the trash branch because the delete happens BEFORE the
+        # hash check, but we use 'stale' for both so the same state is
+        # safe for any returned row. All that matters for this test is
+        # the COUNT of events in the summary.
+        state.last_hash = "stale"
+        return state
+
+    # Build a per-id state lookup so the trash row keeps its own
+    # zoho_task_id and the delete event line up cleanly.
+    states_by_id = {
+        "N0": _state_for("N0"),
+        "N1": _state_for("N1"),
+        "N-GONE": _state_for("N-GONE"),
+    }
+
+    sess_lookup = MagicMock()
+
+    def _lookup(query):
+        result = MagicMock()
+        nirvana_id = None
+        try:
+            clauses = getattr(query, "_whereclause", None)
+            # Best-effort: extract the literal external_task_id from the
+            # query when possible; default to the first row's state. The
+            # test only asserts on the count of events in the summary, so
+            # an occasional miss just causes one wrong zoho_task_id in the
+        except Exception:
+            pass
+        nirvana_id = next(iter(states_by_id))
+        result.scalar_one_or_none = MagicMock(return_value=states_by_id[nirvana_id])
+        result.scalar_one = MagicMock(return_value=states_by_id[nirvana_id])
+        return result
+
+    # Simpler: build a session.execute side_effect that cycles through
+    # state lookups in order. _process_nirvana_task does at most 2-3 lookups
+    # per row (state lookup, then optional zoho fetch). The first lookup
+    # for each row's nirvana_id wins; later lookups get any state. This
+    # keeps the test focused on the count of events, not on per-id
+    # identification.
+    lookup_queue = []
+
+    def _enqueue_lookups_for_row(nirvana_id):
+        # initial state lookup for this row
+        lookup_queue.append(states_by_id[nirvana_id])
+        # subsequent lookups (priority neutralisation, terminal guard)
+        # only fire when norm diverges; with stale last_hash they will
+        # fire, so pad with the same state.
+        lookup_queue.append(states_by_id[nirvana_id])
+        lookup_queue.append(states_by_id[nirvana_id])
+
+    _enqueue_lookups_for_row("N0")
+    _enqueue_lookups_for_row("N1")
+    _enqueue_lookups_for_row("N-GONE")
+
+    sess = AsyncMock()
+
+    async def _execute(query):
+        result = MagicMock()
+        if lookup_queue:
+            state = lookup_queue.pop(0)
+        else:
+            state = states_by_id["N0"]
+        result.scalar_one_or_none = MagicMock(return_value=state)
+        result.scalar_one = MagicMock(return_value=state)
+        return result
+
+    sess.execute = _execute
+    sess.add = MagicMock()
+    sess.commit = AsyncMock()
+    sess.begin = MagicMock(return_value=AsyncMock(
+        __aenter__=AsyncMock(return_value=sess),
+        __aexit__=AsyncMock(return_value=None),
+    ))
+    factory_ctx = AsyncMock(
+        __aenter__=AsyncMock(return_value=sess),
+        __aexit__=AsyncMock(return_value=None),
+    )
+    factory = MagicMock(return_value=factory_ctx)
+    ctx["session_factory"] = factory
+    ctx["redis"].get = AsyncMock(return_value=None)
+    ctx["redis"].set = AsyncMock(return_value=True)
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z", "Subject": "Task"}]}
+    )
+
+    mock_delete_zoho = AsyncMock()
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    mock_summary = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_summary)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_summary.assert_awaited_once()
+    channel, events, subject = mock_summary.call_args.args
+    assert channel == "nirvana_poll_sweep"
+    assert len(events) == 3, f"expected 3 events (2 enqueues + 1 trash delete), got {events!r}"
+    assert subject == "[zts] nirvana_poll_sweep: 3 event(s)"
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_silent_when_nothing_changed(complete_env, monkeypatch):
+    """A quiet cycle calls the helper once with an empty list; the helper
+    decides internally not to send. Most 15-minute cycles look like this."""
+    from app.worker.reconciler import nirvana_poll_sweep
+    from app.core.normalise import NormalisedTask
+    from app.core.hash import canonical_hash
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return []
+        return [{"id": "N1", "name": "Buy milk", "due": None, "done": False}]
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    norm = NormalisedTask(title="Buy milk", due_date=None, priority=1, is_completed=False)
+    state = MagicMock()
+    state.zoho_task_id = "Z1"
+    state.external_task_id = "N1"
+    state.provider = "nirvana"
+    state.last_hash = canonical_hash(norm)
+
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    mock_summary = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_summary)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_not_called()
+    mock_summary.assert_awaited_once()
+    assert mock_summary.call_args.args[1] == []
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_one_bad_task_does_not_abort_the_walk(complete_env, monkeypatch):
+    """A per-task exception becomes an event line, and the remaining tasks
+    in the walk are still processed. The poll must never look clean while
+    having silently done nothing."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return []
+        return [
+            {"id": "N-bad", "name": "Boom", "due": None, "done": False},
+            {"id": "N-good", "name": "Fine", "due": None, "done": False},
+        ]
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    # session.execute raises on every call -> _process_nirvana_task raises
+    # -> _process_one converts to an ERROR event per task. The sweep must
+    # process BOTH rows; neither should abort the other.
+    sessions = AsyncMock(side_effect=RuntimeError("db gone"))
+    sess = AsyncMock()
+    sess.execute = sessions
+    sess.add = MagicMock()
+    sess.commit = AsyncMock()
+    sess.begin = MagicMock(return_value=AsyncMock(
+        __aenter__=AsyncMock(return_value=sess),
+        __aexit__=AsyncMock(return_value=None),
+    ))
+    factory_ctx = AsyncMock(
+        __aenter__=AsyncMock(return_value=sess),
+        __aexit__=AsyncMock(return_value=None),
+    )
+    factory = MagicMock(return_value=factory_ctx)
+    ctx["session_factory"] = factory
+
+    mock_summary = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_summary)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_summary.assert_awaited_once()
+    events = mock_summary.call_args.args[1]
+    assert any(e.startswith("ERROR on Nirvana N-bad") for e in events), events
+    assert any("N-good" in e for e in events), events
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_trash_delete_suppresses_per_row_email(complete_env, monkeypatch):
+    """The poll's trash delete must not email per row — it is reported
+    through the cycle summary instead."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-GONE", "name": "Trashed", "due": None, "done": False}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-GONE"
+    state.external_task_id = "N-GONE"
+    state.provider = "nirvana"
+    state.last_hash = "match"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+    ctx["redis"].get = AsyncMock(return_value=None)
+    ctx["redis"].set = AsyncMock(return_value=True)
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z-GONE", "Subject": "Trashed"}]}
+    )
+
+    mock_delete_zoho = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", AsyncMock())
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_delete_zoho.assert_called_once()
+    assert mock_delete_zoho.call_args.kwargs.get("notify") is False
+
