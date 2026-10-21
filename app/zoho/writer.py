@@ -96,8 +96,16 @@ async def delete_zoho_task(
     zoho_task_id: str,
     access_token: str,
     task_name: str | None = None,
+    notify: bool = True,
 ) -> None:
-    """EDGE-2: DELETE Zoho task + Resend email. 404 is idempotent (no email). EDGE-6: Resend failure logged."""
+    """EDGE-2: DELETE Zoho task + Resend email. 404 is idempotent (no email). EDGE-6: Resend failure logged.
+
+    `notify=False` suppresses the per-row email for batched callers
+    (`orphan_sweep`, which emits ONE cycle summary instead). The default
+    keeps every other caller's behaviour unchanged. The DELETE itself and
+    the 404 early-return stay outside the guard — `notify` controls the
+    email only, never the deletion.
+    """
     async with httpx.AsyncClient() as client:
         resp = await client.delete(
             f"{ZOHO_EU_BASE_URL}/Tasks/{zoho_task_id}",
@@ -110,14 +118,15 @@ async def delete_zoho_task(
     log.info("zoho_task_deleted", zoho_id=zoho_task_id)
     display_name = task_name or zoho_task_id
     name_line = f"<p><strong>Task:</strong> {task_name} <code>({zoho_task_id})</code></p>" if task_name else f"<p><strong>Task ID:</strong> <code>{zoho_task_id}</code></p>"
-    await send_deletion_notification(
-        subject=f"[zoho-todoist-sync] Zoho task deleted: {display_name}",
-        html=(
-            f"{name_line}"
-            f"<p>The Zoho CRM task was deleted by the sync service because the corresponding "
-            f"Todoist task was deleted.</p>"
-        ),
-    )
+    if notify:
+        await send_deletion_notification(
+            subject=f"[zoho-todoist-sync] Zoho task deleted: {display_name}",
+            html=(
+                f"{name_line}"
+                f"<p>The Zoho CRM task was deleted by the sync service because the corresponding "
+                f"Todoist task was deleted.</p>"
+            ),
+        )
 
 
 async def write_todoist_id_to_zoho(
