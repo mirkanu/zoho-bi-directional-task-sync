@@ -470,6 +470,13 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     observations — see the DIRECTION 6 branch in _process_nirvana_task. The
     one exception is a task that is BOTH trashed and done (Nirvana auto-trashes
     on completion): those route to a terminal Zoho Status, never a deletion.
+
+    Notifications: the POLL'S OWN decisions only — enqueues, trash deletes
+    and per-task errors — accumulated into `events` and emitted as ONE
+    send_cycle_summary per cycle. Writes that sync_task performs later,
+    when it consumes those enqueued jobs, are outside this cycle and
+    still notify through the writer path; a future plan may batch those
+    too, but they are not covered here.
     """
     settings = get_settings()
     if settings.task_provider != "nirvana":
