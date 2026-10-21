@@ -288,6 +288,18 @@ async def get_zoho_status(zoho_token: str, zoho_id: str) -> dict | None:
     return data[0]
 
 
+async def _zoho_status_of(zoho_token: str, zoho_id: str) -> str | None:
+    """Current Zoho Status, or None when the task is gone / unreadable.
+
+    Distinct from get_zoho_status, which returns the whole record: this one
+    exists so poll_until's truthiness test means "Status has a value", which
+    is what direction 5 is waiting for after the poll routes a done Nirvana
+    task to complete_zoho_task.
+    """
+    data = await get_zoho_status(zoho_token, zoho_id)
+    return (data or {}).get("Status")
+
+
 async def find_zoho_id_by_title(zoho_token: str, subject_prefix: str) -> str | None:
     """Search for a Zoho task by subject prefix (utility, used in cleanup)."""
     async with httpx.AsyncClient(timeout=30) as http:
@@ -375,6 +387,7 @@ async def run_e2e() -> int:
         # =====================================================================
         step(f"DIRECTION 1 (Zoho → Nirvana CREATE): creating Zoho task with prefix {prefix!r}")
         zoho_id = await create_zoho_task(s, zoho_token, prefix)
+        created_zoho_ids.append(zoho_id)
         print(f"  Zoho task created: {zoho_id}")
 
         step("  enqueuing sync_task...")
@@ -393,7 +406,7 @@ async def run_e2e() -> int:
         )
         assert title == prefix, f"Nirvana title mismatch: got {title!r}"
         print(f"  OK — Nirvana title: {title!r}")
-        cleanup_nirvana_ids.append(nirvana_id)
+        created_nirvana_ids.append(nirvana_id)
 
         # =====================================================================
         # DIRECTION 2: Zoho UPDATE (subject) → Nirvana UPDATE
@@ -427,138 +440,137 @@ async def run_e2e() -> int:
         print("  OK — Nirvana task is_completed=True")
 
         # =====================================================================
-        # DIRECTION 4: Nirvana CREATE → Zoho CREATE (force via sync_task enqueue
-        # to skip 15-min poll; the poll-sweep code path itself was verified by
-        # the 16:00 sweep which saw all 25 rows correctly)
+        # DIRECTION 4 (NEGATIVE): a Nirvana-only task stays isolated.
+        #
+        # Sync-origin policy, 2026-10-21 (CLAUDE.md top blockquote): only
+        # Zoho-created tasks propagate to Nirvana. A task created by hand in
+        # Nirvana must NEVER create a Zoho counterpart and must never appear in
+        # sync_state.
+        #
+        # The fixture MUST be created through the raw client (create_tasks) and
+        # NOT through task_provider.create() — the latter applies BASE_TAGS
+        # ("Expo", "Zoho"), which would tag the fixture and make this test
+        # pass while the policy was actually broken. That false green is the
+        # same class of bug as the 2026-10-20 incident.
         # =====================================================================
-        step("DIRECTION 4 (Nirvana → Zoho CREATE): creating Nirvana task + enqueuing sync")
-        from app.core.normalise import NormalisedTask
-        # Snapshot sync_state row count before
-        from app.db.models import SyncState as _SS
-        async with sf() as session:
-            before = (await session.execute(select(_SS.zoho_task_id))).scalars().all()
-            before_count = len(before)
-        nirvana_only_subject = f"{prefix}-nirvana-only"
-        norm = NormalisedTask(
-            title=nirvana_only_subject,
-            due_date=None,
-            priority=1,
-            is_completed=False,
-        )
-        new_nirvana_id = await task_provider.create(norm, zoho_task_id="placeholder")
-        print(f"  Nirvana task created: {new_nirvana_id}")
-        cleanup_nirvana_ids.append(new_nirvana_id)
+        step("DIRECTION 4 (Nirvana-only task stays isolated — negative test)")
+        iso_subject = f"{prefix}-nirvana-only"
+        created = await nirvana.create_tasks([{
+            "name": iso_subject,
+            "state": "inbox",
+            "starred": False,
+        }])
+        from app.nirvana.writer import _extract_created_items
+        iso_items = _extract_created_items(created)
+        assert iso_items, f"create_tasks returned nothing parseable: {created!r}"
+        iso_nirvana_id = str(iso_items[0]["id"])
+        created_nirvana_ids.append(iso_nirvana_id)
+        print(f"  created untagged Nirvana task (no Zoho tag): {iso_nirvana_id}")
 
-        step("  waiting for Nirvana → Zoho sync (via manual enqueue, since poll runs every 15min)...")
-        # The sync direction here is: when Nirvana is the source, sync_task is
-        # enqueued from nirvana_poll_sweep (source='nirvana_poll'). We simulate
-        # that by directly enqueueing sync_task with a placeholder — but the
-        # system looks up by external_task_id, not zoho_id. Instead, use the
-        # poll-sweep enqueue path:
-        from app.worker.enqueue import enqueue_sync
-        await enqueue_sync(redis, str(new_nirvana_id), defer_secs=0, source="nirvana_poll_test")
-        print("  enqueued nirvana_poll_test sync")
+        step("  running the real nirvana_poll_sweep against it ...")
+        await run_poll_once(poll_ctx, label="direction 4")
 
-        # Poll sync_state for the new row (zoho_id will be auto-created)
-        async def get_sync_state_for_external():
-            async with sf() as session:
-                r = await session.execute(
-                    select(_SS.zoho_task_id).where(
-                        _SS.external_task_id == str(new_nirvana_id),
-                        _SS.provider == "nirvana",
-                    )
-                )
-                return r.scalar_one_or_none()
+        leaked_zoho_id = await find_zoho_id_for_nirvana_id(sf, iso_nirvana_id)
+        assert leaked_zoho_id is None, (
+            f"POLICY VIOLATION: Nirvana-only task {iso_nirvana_id} produced Zoho "
+            f"counterpart {leaked_zoho_id}. Only Zoho-origin tasks may propagate."
+        )
+        print(f"  OK — no Zoho counterpart created for {iso_nirvana_id}")
 
-        new_zoho_id = await poll_until(
-            get_sync_state_for_external,
-            error_msg=f"Nirvana {new_nirvana_id} never got a Zoho counterpart",
-        )
-        print(f"  sync_state linked Nirvana {new_nirvana_id} → Zoho {new_zoho_id}")
-        cleanup_zoho_id_for_create = new_zoho_id
-
-        step("  verifying Zoho task content mirrors Nirvana task ...")
-        async def get_zoho_subject():
-            data = await get_zoho_status(zoho_token, new_zoho_id)
-            return (data or {}).get("Subject")
-        subject_in_zoho = await poll_until(
-            get_zoho_subject,
-            error_msg="Zoho task never picked up Subject from Nirvana",
-        )
-        assert subject_in_zoho == nirvana_only_subject, (
-            f"Zoho subject mismatch: got {subject_in_zoho!r}, expected {nirvana_only_subject!r}"
-        )
-        print(f"  OK — Zoho Subject: {subject_in_zoho!r}")
-        cleanup_zoho_ids_after = [cleanup_zoho_id_for_create]
+        # Stronger assertion: nothing the poll did could have linked it either.
+        leftovers = await sync_state_rows_for([], [iso_nirvana_id], sf)
+        assert leftovers == [], f"unexpected sync_state rows for the isolated task: {leftovers!r}"
+        print("  OK — sync_state unchanged for the Nirvana-only task")
 
         # =====================================================================
-        # DIRECTION 5: Nirvana COMPLETE → Zoho COMPLETE (via sync_task enqueue)
+        # DIRECTION 5: Nirvana COMPLETE -> Zoho terminal Status, via the poll.
+        #
+        # A fresh Zoho-origin pair. The D1 pair is already completed on the Zoho
+        # side, so it cannot demonstrate a fresh terminal-status write.
         # =====================================================================
-        step("DIRECTION 5 (Nirvana → Zoho COMPLETE)")
-        await task_provider.complete(str(new_nirvana_id))
-        await enqueue_sync(redis, str(new_nirvana_id), defer_secs=0, source="nirvana_poll_test")
-        async def get_zoho_status_after_complete():
-            data = await get_zoho_status(zoho_token, new_zoho_id)
-            return (data or {}).get("Status")
-        status_in_zoho = await poll_until(
-            get_zoho_status_after_complete,
-            error_msg="Zoho Status never updated to terminal after Nirvana completion",
+        step("DIRECTION 5 (Nirvana → Zoho COMPLETE, via the real poll)")
+        d5_zoho_id, d5_nirvana_id = await make_zoho_origin_pair(
+            s, redis, sf, zoho_token, f"{prefix}-d5"
         )
-        # First terminal status from settings (default = "Completed")
+        created_zoho_ids.append(d5_zoho_id)
+        created_nirvana_ids.append(d5_nirvana_id)
+        print(f"  Zoho {d5_zoho_id} <-> Nirvana {d5_nirvana_id}")
+
+        await task_provider.complete(str(d5_nirvana_id))
+        await run_poll_once(poll_ctx, label="direction 5")
+
         terminal = s.zoho_terminal_statuses_list[0]
-        assert status_in_zoho == terminal, (
-            f"Zoho Status mismatch after Nirvana complete: got {status_in_zoho!r}, expected {terminal!r}"
+        status_in_zoho = await poll_until(
+            lambda: _zoho_status_of(zoho_token, d5_zoho_id),
+            timeout_s=60,
+            error_msg=f"Zoho {d5_zoho_id} never reached a terminal Status after Nirvana completion",
         )
-        print(f"  OK — Zoho Status = {status_in_zoho!r}")
+        assert status_in_zoho == terminal, (
+            f"Zoho Status mismatch: got {status_in_zoho!r}, expected {terminal!r}"
+        )
+        print(f"  OK — Zoho Status = {status_in_zoho!r} (from ZOHO_TERMINAL_STATUSES)")
+
+        # Regression guard for the "trash must not delete completed work" rule:
+        # the D1 pair's Nirvana task is done AND trashed by now, so every poll
+        # run sees it. If the trash branch regressed to an unconditional delete,
+        # Zoho {zoho_id} from direction 1 would be gone by now.
+        still_there = await get_zoho_status(zoho_token, zoho_id)
+        assert still_there is not None, (
+            f"REGRESSION: the D1 Zoho task {zoho_id} was deleted. A task that is "
+            "done=True AND trashed must route to a terminal Status, not a delete."
+        )
+        print(f"  OK — the completed D1 pair's Zoho task {zoho_id} survived the poll")
 
         # =====================================================================
-        # DIRECTION 6: Nirvana DELETE → Zoho DELETE (via sync_task enqueue)
+        # DIRECTION 6: Nirvana TRASH -> Zoho DELETE, via the poll.
         # =====================================================================
-        # =====================================================================
-        # DIRECTION 6: Nirvana DELETE → Zoho DELETE (via sync_task enqueue)
-        # =====================================================================
-        step("DIRECTION 6 (Nirvana → Zoho DELETE)")
-        await task_provider.delete(str(new_nirvana_id))
-        await enqueue_sync(redis, str(new_nirvana_id), defer_secs=0, source="nirvana_poll_test")
-        # After delete, get_zoho_status returns None
-        deadline = time.monotonic() + 30
-        last = None
+        step("DIRECTION 6 (Nirvana → Zoho DELETE, via the real poll)")
+        await task_provider.delete(str(d5_nirvana_id))
+        await run_poll_once(poll_ctx, label="direction 6")
+
+        deadline = time.monotonic() + 60
+        last = "sentinel"
         while time.monotonic() < deadline:
-            last = await get_zoho_status(zoho_token, new_zoho_id)
+            last = await get_zoho_status(zoho_token, d5_zoho_id)
             if last is None:
                 break
             await asyncio.sleep(2)
-        assert last is None, f"Zoho {new_zoho_id} still present after Nirvana delete"
-        print(f"  OK — Zoho {new_zoho_id} gone after Nirvana delete")
-        # cleanup_zoho_ids_after was pre-initialised; the row is already gone so leave it empty
+        assert last is None, f"Zoho {d5_zoho_id} still present after Nirvana was trashed"
+        print(f"  OK — Zoho {d5_zoho_id} deleted after Nirvana {d5_nirvana_id} was trashed")
 
         # =====================================================================
-        # DIRECTION 7: Zoho DELETE → Nirvana DELETE
+        # DIRECTION 7: Zoho DELETE -> Nirvana DELETE.
+        #
+        # Uses its own fresh pair. Reusing the D1 pair would make the assertion
+        # pass for the wrong reason: its Nirvana task is already trashed, so
+        # NirvanaClient.fetch() raises regardless of what the sync did.
         # =====================================================================
         step("DIRECTION 7 (Zoho → Nirvana DELETE)")
-        # Reuse original zoho_id (which we already completed in DIRECTION 3);
-        # DELETE should propagate to Nirvana.
-        await delete_zoho_task(zoho_id, zoho_token)
-        await redis.enqueue_job("sync_task", zoho_id, _defer_by=2)
-
-        async def nirvana_gone():
-            try:
-                t = await nirvana.fetch(nirvana_id)
-                return None  # still exists
-            except Exception:
-                return True  # gone
-        gone2 = await poll_until(
-            nirvana_gone,
-            error_msg=f"Nirvana task {nirvana_id} still exists after Zoho delete",
-            timeout_s=30,
+        d7_zoho_id, d7_nirvana_id = await make_zoho_origin_pair(
+            s, redis, sf, zoho_token, f"{prefix}-d7"
         )
-        print(f"  OK — Nirvana {nirvana_id} gone after Zoho delete")
-        # Remove from cleanup list since both sides are gone
-        if nirvana_id in cleanup_nirvana_ids:
-            cleanup_nirvana_ids.remove(nirvana_id)
+        created_zoho_ids.append(d7_zoho_id)
+        created_nirvana_ids.append(d7_nirvana_id)
+
+        await delete_zoho_task(d7_zoho_id, zoho_token, notify=False)
+        await redis.enqueue_job("sync_task", d7_zoho_id, _defer_by=2)
+
+        async def d7_nirvana_gone():
+            try:
+                await nirvana.fetch(d7_nirvana_id)
+                return None
+            except Exception:
+                return True
+
+        gone = await poll_until(
+            d7_nirvana_gone,
+            timeout_s=60,
+            error_msg=f"Nirvana task {d7_nirvana_id} still exists after Zoho delete",
+        )
+        assert gone is True
+        print(f"  OK — Nirvana {d7_nirvana_id} gone after Zoho {d7_zoho_id} delete")
 
         print("\n=== ALL 7 DIRECTION TESTS PASSED ===")
-        print(f"Cleanup remaining: nirvana={cleanup_nirvana_ids}, zoho={cleanup_zoho_ids_after}")
         return 0
 
     except AssertionError as e:
