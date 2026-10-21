@@ -38,8 +38,15 @@ class TaskProvider(Protocol):
         """Mark an existing task complete."""
         ...
 
-    async def delete(self, external_id: str, task_name: str | None = None) -> None:
-        """Delete (or soft-delete) an existing task. Sends a Resend notification."""
+    async def delete(self, external_id: str, task_name: str | None = None, notify: bool = True) -> None:
+        """Delete (or soft-delete) an existing task.
+
+        Sends a Resend notification unless `notify=False` — batched callers
+        (`orphan_sweep`) pass False and emit one cycle summary instead of
+        one email per row. The parameter is defaulted so structural typing
+        stays satisfied for both implementers and every existing call site
+        keeps working.
+        """
         ...
 
     async def close(self) -> None:

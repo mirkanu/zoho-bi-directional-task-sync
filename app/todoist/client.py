@@ -144,7 +144,7 @@ class TodoistClient:
 
         await complete_todoist_task(external_id, self._api)
 
-    async def delete(self, external_id: str, task_name: str | None = None) -> None:
+    async def delete(self, external_id: str, task_name: str | None = None, notify: bool = True) -> None:
         from app.todoist.writer import delete_todoist_task
 
-        await delete_todoist_task(external_id, self._api, task_name=task_name)
+        await delete_todoist_task(external_id, self._api, task_name=task_name, notify=notify)
