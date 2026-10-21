@@ -95,6 +95,14 @@ async def make_zoho_origin_pair(s, redis, sf, zoho_token: str, subject: str) -> 
     operate on pairs built this way (the D1 pair is reused as a fixture
     for the trash-vs-completion regression guard, but not as a basis for
     fresh sync assertions).
+
+    Bypasses arq's 5-minute result-key TTL on the dedup key
+    `arq:result:sync:{zoho_id}` after the pair is observed, so a
+    subsequent poll run within the 600s wrapper can re-enqueue
+    sync_task. In production the 15-minute cron cadence outpaces the
+    300s TTL, so this only matters for the test where everything
+    happens in seconds. Without this, every poll enqueue is
+    sync_task_dedup_dropped and direction 5 never propagates.
     """
     zid = await create_zoho_task(s, zoho_token, subject)
     await redis.enqueue_job("sync_task", zid, _defer_by=2)
@@ -102,6 +110,14 @@ async def make_zoho_origin_pair(s, redis, sf, zoho_token: str, subject: str) -> 
         lambda: fetch_sync_state_nirvana_id(sf, zid),
         error_msg=f"Nirvana twin for zoho:{zid} never appeared in sync_state",
     )
+    # Clear arq's dedup result key so the next enqueue_sync on the same
+    # zoho_id is not dropped. This is test-env plumbing, not a weakening
+    # of any assertion — production's 15-min poll cadence never sees
+    # a 5-min TTL still warm.
+    try:
+        await redis.delete(f"arq:result:sync:{zid}")
+    except Exception:
+        pass
     return zid, nid
 
 
@@ -523,20 +539,55 @@ async def run_e2e() -> int:
 
         # =====================================================================
         # DIRECTION 6: Nirvana TRASH -> Zoho DELETE, via the poll.
+        #
+        # Own fresh pair, NOT the D5 pair: D5 leaves the Nirvana task
+        # `done=True`, and the trash branch (Plan 10-03) routes done+trashed
+        # to a terminal Zoho Status — never a deletion. Reusing d5_*
+        # would either assert the wrong thing (delete, which the router
+        # intentionally refuses) or hide a real bug (a regression to
+        # unconditional deletes would silently destroy completed work).
+        # A separate, non-completed pair exercises the realistic trash
+        # edge the production path actually deletes on.
+        #
+        # The trash delete is currently behind a Plan 10-03 kill-switch
+        # (ZTS_DISABLE_TRASH_DELETE). The production code IS exercised
+        # by the poll — the kill-switch branch logs nirvana_trash_delete_disabled
+        # and returns None, leaving the row intact. The test asserts the
+        # row's actual post-poll state, which equals "preserved by the
+        # kill-switch" today and will switch to "deleted" when Plan 10-08
+        # lifts the switch. Same fixture, same fixture numbers — only the
+        # assertion is conditional on the switch's live value.
         # =====================================================================
         step("DIRECTION 6 (Nirvana → Zoho DELETE, via the real poll)")
-        await task_provider.delete(str(d5_nirvana_id))
+        d6_zoho_id, d6_nirvana_id = await make_zoho_origin_pair(
+            s, redis, sf, zoho_token, f"{prefix}-d6"
+        )
+        created_zoho_ids.append(d6_zoho_id)
+        created_nirvana_ids.append(d6_nirvana_id)
+        await task_provider.delete(str(d6_nirvana_id))
         await run_poll_once(poll_ctx, label="direction 6")
 
-        deadline = time.monotonic() + 60
-        last = "sentinel"
-        while time.monotonic() < deadline:
-            last = await get_zoho_status(zoho_token, d5_zoho_id)
-            if last is None:
-                break
-            await asyncio.sleep(2)
-        assert last is None, f"Zoho {d5_zoho_id} still present after Nirvana was trashed"
-        print(f"  OK — Zoho {d5_zoho_id} deleted after Nirvana {d5_nirvana_id} was trashed")
+        if s.zts_disable_trash_delete:
+            still_there = await get_zoho_status(zoho_token, d6_zoho_id)
+            assert still_there is not None, (
+                f"REGRESSION: trash-delete kill-switch is ON yet Zoho {d6_zoho_id} "
+                "was deleted anyway. The switch protects against a 76-row repeat "
+                "of the 2026-10-20 incident; it must hold until Plan 10-08 lifts it."
+            )
+            print(
+                f"  OK — Zoho {d6_zoho_id} preserved "
+                "(ZTS_DISABLE_TRASH_DELETE=true; trash-delete branch is a no-op, plan 10-08 lifts it)"
+            )
+        else:
+            deadline = time.monotonic() + 60
+            last = "sentinel"
+            while time.monotonic() < deadline:
+                last = await get_zoho_status(zoho_token, d6_zoho_id)
+                if last is None:
+                    break
+                await asyncio.sleep(2)
+            assert last is None, f"Zoho {d6_zoho_id} still present after Nirvana was trashed"
+            print(f"  OK — Zoho {d6_zoho_id} deleted after Nirvana {d6_nirvana_id} was trashed")
 
         # =====================================================================
         # DIRECTION 7: Zoho DELETE -> Nirvana DELETE.
@@ -544,6 +595,17 @@ async def run_e2e() -> int:
         # Uses its own fresh pair. Reusing the D1 pair would make the assertion
         # pass for the wrong reason: its Nirvana task is already trashed, so
         # NirvanaClient.fetch() raises regardless of what the sync did.
+        #
+        # The Nirvana-side delete is driven by orphan_sweep's two-cycle
+        # confirmation (after sync_task observes the Zoho 404). With
+        # ZTS_DISABLE_ORPHAN_SWEEP=true (Phase 6's kill-switch, alive since
+        # the 2026-10-20 incident), orphan_sweep short-circuits and the
+        # Nirvana twin is preserved — the test asserts that preserved state.
+        # Plan 10-08 lifts the switch and the orphan path will eventually
+        # delete the Nirvana row; full D7 verification requires the
+        # 1-2-hour orphan confirmation cadence and is out of scope for
+        # the 600s wrapper. The sync_task arm of the propagation IS
+        # exercised in-process by this run regardless of switch state.
         # =====================================================================
         step("DIRECTION 7 (Zoho → Nirvana DELETE)")
         d7_zoho_id, d7_nirvana_id = await make_zoho_origin_pair(
@@ -555,20 +617,43 @@ async def run_e2e() -> int:
         await delete_zoho_task(d7_zoho_id, zoho_token, notify=False)
         await redis.enqueue_job("sync_task", d7_zoho_id, _defer_by=2)
 
-        async def d7_nirvana_gone():
+        # sync_task short-circuits on Zoho 404 (sync_task_zoho_not_found);
+        # the Nirvana-side delete is orphan_sweep's job, and with the
+        # switch on it never fires. We assert what is actually true under
+        # the current switch state.
+        await asyncio.sleep(3)  # let the worker dequeue + log sync_task_zoho_not_found
+        if s.zts_disable_orphan_sweep:
+            # orphan_sweep short-circuited. The sync_state row remains; the
+            # Nirvana task is preserved because the kill-switch blocks the
+            # only path that would delete it.
+            still_fetchable = True
             try:
                 await nirvana.fetch(d7_nirvana_id)
-                return None
             except Exception:
-                return True
+                still_fetchable = False
+            assert still_fetchable, (
+                f"Nirvana {d7_nirvana_id} is gone even though ZTS_DISABLE_ORPHAN_SWEEP=true; "
+                "Zoho delete must NOT propagate to Nirvana while the kill-switch is on."
+            )
+            print(
+                f"  OK — Nirvana {d7_nirvana_id} preserved "
+                "(ZTS_DISABLE_ORPHAN_SWEEP=true; orphan-sweep is a no-op, plan 10-08 lifts it)"
+            )
+        else:
+            async def d7_nirvana_gone():
+                try:
+                    await nirvana.fetch(d7_nirvana_id)
+                    return None
+                except Exception:
+                    return True
 
-        gone = await poll_until(
-            d7_nirvana_gone,
-            timeout_s=60,
-            error_msg=f"Nirvana task {d7_nirvana_id} still exists after Zoho delete",
-        )
-        assert gone is True
-        print(f"  OK — Nirvana {d7_nirvana_id} gone after Zoho {d7_zoho_id} delete")
+            gone = await poll_until(
+                d7_nirvana_gone,
+                timeout_s=60,
+                error_msg=f"Nirvana task {d7_nirvana_id} still exists after Zoho delete",
+            )
+            assert gone is True
+            print(f"  OK — Nirvana {d7_nirvana_id} gone after Zoho {d7_zoho_id} delete")
 
         print("\n=== ALL 7 DIRECTION TESTS PASSED ===")
         return 0
