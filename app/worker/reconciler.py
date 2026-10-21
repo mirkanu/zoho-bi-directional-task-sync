@@ -172,6 +172,10 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     time of writing); the original 200-item "hard cap" assumption from
     RESEARCH.md Pitfall 4 was wrong, offset/has_more pagination is real and
     supported.
+
+    Scope is a policy boundary, not just a performance one: only Zoho-origin
+    tasks sync. See the SYNC ORIGIN POLICY comment at the tags filter below
+    and the `state is None` branch. Do not widen either.
     """
     settings = get_settings()
     if settings.task_provider != "nirvana":
@@ -185,6 +189,24 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     counts = await task_provider.get_task_counts()
     log.info("nirvana_poll_sweep_start", counts=counts)
 
+    # SYNC ORIGIN POLICY (2026-10-21, CLAUDE.md top blockquote +
+    # memory `sync-origin-policy.md`): ONLY Zoho-created tasks propagate
+    # to Nirvana. A task the user creates by hand in the Nirvana app is
+    # intentionally Nirvana-only — personal notes, not personal tasks —
+    # and must never create a Zoho counterpart.
+    #
+    # The `tags=["Zoho"]` filter is what enforces that, and it is NOT a
+    # performance optimisation that may be widened. Every task this sync
+    # creates carries the tag (app.nirvana.writer.BASE_TAGS), so the filter
+    # is exactly the set of "Zoho-originated" tasks. The 218 untagged tasks
+    # in the live account (verified 2026-10-21) are correctly invisible here.
+    #
+    # RESEARCH.md BLOCKER-2 considered and the user REJECTED three
+    # widenings on 2026-10-21: (A) tag-based opt-in — that is what this IS;
+    # (B) creation-window adoption — would adopt 24 untagged tasks created
+    # since 2026-10-01 on the very first run; (C) full-account adoption —
+    # would create 218 Zoho tasks at once, structurally identical to the
+    # 76-deletion incident of 2026-10-20. Do not re-litigate.
     tasks = await task_provider.get_tasks_paginated(
         page_size=NIRVANA_POLL_PAGE_SIZE, max_pages=NIRVANA_POLL_MAX_PAGES, tags=["Zoho"]
     )
@@ -210,6 +232,18 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
             )
             state = result.scalar_one_or_none()
 
+        # SYNC ORIGIN POLICY (2026-10-21): a Zoho-tagged Nirvana task with no
+        # sync_state row is NOT a TODO and NOT a hook for a create path.
+        # Under the policy it can only be one of two things:
+        #   (a) a Nirvana-side task the user manually tagged "Zoho" — which
+        #       per the policy stays Nirvana-only like any other; or
+        #   (b) a sync_state row that was lost or never restored.
+        # Both cases resolve the same way: do nothing this cycle. Creating a
+        # Zoho task here would violate the policy and would also be an
+        # unbounded creation path — `zoho_task_id` is the sync_state primary
+        # key and there is no unique constraint on (external_task_id,
+        # provider), so a create branch is a mass-creation hazard, not a
+        # feature. See memory `sync-origin-policy.md` rule 1.
         if state is None:
             log.debug("nirvana_poll_sweep_unmatched_task", nirvana_id=nirvana_id)
             continue
