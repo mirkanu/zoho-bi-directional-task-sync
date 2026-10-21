@@ -1473,14 +1473,17 @@ async def test_orphan_sweep_emits_one_cycle_summary_for_many_deletes(complete_en
     await orphan_sweep(ctx)
 
     # Five rows reached deletion; events list should hold 5 lines (one per row).
-    # The summary must be called EXACTLY once even though 5 deletes fired.
+    # The summary must be called EXACTLY once even though 5 deletes fired —
+    # and every one of the five is notable, so the severity filter keeps all
+    # of them (a filter that dropped real deletions would defeat the purpose).
     from app.worker import reconciler as _recon
     mock_cycle_summary_obj = _recon.send_cycle_summary
     assert mock_cycle_summary_obj.await_count == 1
     channel, events, subject = mock_cycle_summary_obj.call_args.args
     assert channel == "orphan_sweep"
     assert len(events) == 5
-    assert "5 event(s)" in subject
+    assert all(e.startswith("deleted Zoho") for e in events), events
+    assert "5 deletion(s)/error(s)" in subject
 
 
 @pytest.mark.asyncio
@@ -1975,8 +1978,12 @@ async def test_nirvana_poll_sweep_emits_one_summary_for_many_decisions(complete_
     mock_summary.assert_awaited_once()
     channel, events, subject = mock_summary.call_args.args
     assert channel == "nirvana_poll_sweep"
-    assert len(events) == 3, f"expected 3 events (2 enqueues + 1 trash delete), got {events!r}"
-    assert subject == "[zts] nirvana_poll_sweep: 3 event(s)"
+    # The severity filter drops the 2 routine `updated Zoho` enqueue lines and
+    # keeps only the trash delete. Before the filter this was 3 events — and a
+    # cycle of routine syncs emailed on every tick.
+    assert len(events) == 1, f"only the trash delete should survive the filter, got {events!r}"
+    assert events[0].startswith("deleted Zoho"), events
+    assert subject == "[zts] nirvana_poll_sweep: 1 deletion(s)/error(s)"
 
 
 @pytest.mark.asyncio
@@ -2117,3 +2124,158 @@ async def test_nirvana_poll_sweep_trash_delete_suppresses_per_row_email(complete
     mock_delete_zoho.assert_called_once()
     assert mock_delete_zoho.call_args.kwargs.get("notify") is False
 
+
+
+# ===========================================================================
+# Quick task 261021-np0 — SEVERITY FILTER: the flood regression tests
+# ===========================================================================
+#
+# Both tests below would have produced a NON-EMPTY summary — and therefore a
+# real Resend email — before the severity filter landed. That is the whole
+# defect: both sweeps run every 15 minutes, so a week of routine syncs was
+# ~48 emails/hour against the Resend free daily quota.
+#
+# Each carries a CONTROL assertion proving the cycle genuinely produced
+# non-notable event lines. Without it, `args[1] == []` would also pass for a
+# sweep that did nothing at all — a vacuous green.
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_routine_only_cycle_emails_nothing(complete_env, monkeypatch):
+    """A poll cycle that only synced routine updates sends NOTHING.
+
+    Two tasks diverge on hash (two `updated Zoho` lines, two enqueues) and the
+    trash walk finds nothing. The severity filter must reduce that to an empty
+    list, so send_cycle_summary's cycle_summary_empty heartbeat fires instead
+    of a Resend send."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return []
+        return [
+            {"id": "N0", "name": "Task 0", "due": None, "done": False},
+            {"id": "N1", "name": "Task 1", "due": None, "done": False},
+        ]
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    def _state_for(nirvana_id):
+        state = MagicMock()
+        state.zoho_task_id = f"Z-{nirvana_id}"
+        state.external_task_id = nirvana_id
+        state.provider = "nirvana"
+        state.last_hash = "stale"   # forces the enqueue path
+        return state
+
+    states_by_id = {"N0": _state_for("N0"), "N1": _state_for("N1")}
+
+    # Same lookup-queue shape as the many-decisions test: each row burns 2-3
+    # state lookups (initial, priority neutralisation, terminal guard).
+    lookup_queue = []
+
+    def _enqueue_lookups_for_row(nirvana_id):
+        for _ in range(3):
+            lookup_queue.append(states_by_id[nirvana_id])
+
+    _enqueue_lookups_for_row("N0")
+    _enqueue_lookups_for_row("N1")
+
+    sess = AsyncMock()
+
+    async def _execute(query):
+        result = MagicMock()
+        state = lookup_queue.pop(0) if lookup_queue else states_by_id["N0"]
+        result.scalar_one_or_none = MagicMock(return_value=state)
+        result.scalar_one = MagicMock(return_value=state)
+        return result
+
+    sess.execute = _execute
+    sess.add = MagicMock()
+    sess.commit = AsyncMock()
+    sess.begin = MagicMock(return_value=AsyncMock(
+        __aenter__=AsyncMock(return_value=sess),
+        __aexit__=AsyncMock(return_value=None),
+    ))
+    factory_ctx = AsyncMock(
+        __aenter__=AsyncMock(return_value=sess),
+        __aexit__=AsyncMock(return_value=None),
+    )
+    factory = MagicMock(return_value=factory_ctx)
+    ctx["session_factory"] = factory
+    ctx["redis"].get = AsyncMock(return_value=None)
+    ctx["redis"].set = AsyncMock(return_value=True)
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z", "Subject": "Task"}]}
+    )
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    mock_summary = AsyncMock()
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_summary)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_summary.assert_awaited_once()
+    _, events, subject = mock_summary.call_args.args
+    assert events == [], f"a routine-only cycle must email nothing, got {events!r}"
+    assert "0 deletion(s)/error(s)" in subject
+
+    # CONTROL: the sweep really did produce routine work. Without this, the
+    # assertions above would pass for a cycle that did nothing at all.
+    assert mock_enqueue.await_count == 2, "cycle produced no routine lines — test is vacuous"
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_first_cycle_only_cycle_emails_nothing(complete_env, monkeypatch):
+    """An orphan_sweep cycle where every row is a first-cycle candidate sends
+    NOTHING. The two-cycle guarantee means a first-cycle line either becomes a
+    deletion (which IS emailed on the next cycle) or resets — so the pre-alert
+    email bought nothing and cost a Resend send every 15 minutes."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    # orphan_check_count=0 keeps both rows BELOW the two-cycle threshold.
+    rows = [
+        _make_state(zoho_task_id=f"Z{i}", todoist_task_id=f"T{i}", orphan_check_count=0)
+        for i in range(3)
+    ]
+    factory, sess = _mock_session_factory_with_rows(rows)
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        side_effect=lambda zid: _healthy_zoho_response(zid)
+    )
+    # External side missing -> "missing" detected -> first cycle, not orphan.
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("gone"))
+
+    _common_orphan_patches(monkeypatch)
+
+    # CONTROL: spy on notable_events so we can prove the PRE-FILTER list was
+    # non-empty. Wrapping rather than replacing keeps the real policy in play.
+    from app.worker import reconciler as _recon
+
+    pre_filter = []
+    real_notable_events = _recon.notable_events
+
+    def _spy(events):
+        pre_filter.extend(events)
+        return real_notable_events(events)
+
+    monkeypatch.setattr("app.worker.reconciler.notable_events", _spy)
+
+    await orphan_sweep(ctx)
+
+    assert len(pre_filter) == 3, f"cycle produced no first-cycle lines — test is vacuous: {pre_filter!r}"
+    assert all(e.startswith("first-cycle candidate Zoho") for e in pre_filter), pre_filter
+
+    mock_cycle_summary = _recon.send_cycle_summary
+    mock_cycle_summary.assert_awaited_once()
+    assert mock_cycle_summary.call_args.args[1] == []
