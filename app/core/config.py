@@ -59,6 +59,17 @@ class Settings(BaseSettings):
     # untouched, so orphan_sweep's behaviour is unchanged.
     zts_disable_trash_delete: bool = True
 
+    # Emergency mute for ALL outbound email (both send_cycle_summary and
+    # send_deletion_notification). Added 2026-10-21 after Phase 10 turned the
+    # sweeps' per-cycle summaries live: both crons run every ~15 minutes and
+    # send_cycle_summary fires on ANY event line, so routine syncs produced one
+    # email per cycle and would exhaust the Resend free daily quota.
+    #
+    # This mutes EMAIL ONLY. No sync, sweep, delete or DB write is affected —
+    # it is a notification-layer switch, not a data-path one. Default False so
+    # normal deployments keep their notifications.
+    zts_disable_notifications: bool = False
+
     @property
     def zoho_terminal_statuses_list(self) -> list[str]:
         return [s.strip() for s in self.zoho_terminal_statuses.split(",") if s.strip()]

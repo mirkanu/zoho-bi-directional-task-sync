@@ -42,6 +42,9 @@ async def send_deletion_notification(subject: str, html: str) -> None:
     """Fire-and-forget Resend email. EDGE-6: failure logged, NOT re-raised."""
     try:
         settings = get_settings()
+        if settings.zts_disable_notifications:
+            log.info("notification_muted", fn="send_deletion_notification")
+            return
         params: resend.Emails.SendParams = {
             "from": settings.resend_sender_email,
             "to": [NOTIFICATION_RECIPIENT],
@@ -99,6 +102,13 @@ async def send_cycle_summary(channel: str, lines: list[str], subject: str) -> No
             return
 
         settings = get_settings()
+        if settings.zts_disable_notifications:
+            log.info(
+                "notification_muted",
+                channel=channel,
+                count=len(lines),
+            )
+            return
         params: resend.Emails.SendParams = {
             "from": settings.resend_sender_email,
             "to": [NOTIFICATION_RECIPIENT],
