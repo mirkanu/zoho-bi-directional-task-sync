@@ -1,21 +1,26 @@
 #!/usr/bin/env bash
 # Run the live E2E sync test against the running Hetzner worker.
 #
-# Exercises the full bidirectional Zoho ↔ Nirvana pipeline end-to-end
-# (create / update / complete / delete, both directions) using the actual
-# sync code path — the script enqueues sync_task jobs to Redis and the
-# running zoho-sync-worker consumes them. Cleans up after itself
-# (best-effort via try/finally).
+# Exercises the Zoho <-> Nirvana pipeline end-to-end using the actual
+# production code path. Directions 1-3 enqueue sync_task into Redis and
+# the running zoho-sync-worker consumes them. Directions 4-6 import and
+# call nirvana_poll_sweep() directly (the cron runs every 15 min, which
+# is not waitable inside a 600s wrapper) — same function, same ctx.
+# Cleans up after itself, including the sync_state rows it created.
+#
+# Direction 4 is a negative test (sync-origin policy, 2026-10-21): a
+# Nirvana-only task must stay isolated — no Zoho counterpart, no
+# sync_state row. It is not a create test.
 #
 # This is the canonical "is the sync working?" sanity check. Run after
 # any change to app/ and after rebuilding the worker image.
 #
-# IMPORTANT — what this does NOT cover: orphan_sweep.
-# Passing this test does NOT justify lifting ZTS_DISABLE_ORPHAN_SWEEP.
-# orphan_sweep needs its own separate dry-run against a non-empty
-# sync_state before the kill-switch can be turned off.
+# IMPORTANT — what this does NOT cover: orphan_sweep. Passing this test
+# does NOT by itself justify lifting ZTS_DISABLE_ORPHAN_SWEEP;
+# orphan_sweep needs its own dry-run against a non-empty sync_state,
+# observed across two consecutive cycles (Plan 10-08).
 #
-# Exit 0 = all 7 propagation directions succeeded.
+# Exit 0 = all 7 propagation directions asserted.
 # Exit 1 = at least one direction failed (assertion or error printed).
 #
 # Usage:

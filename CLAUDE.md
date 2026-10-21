@@ -35,12 +35,15 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
 
 ## Live E2E Test
 
-`./scripts/run_live_e2e.sh` is the canonical post-change and pre-deploy gate. It runs `scripts/e2e_nirvana_test.py` against the running worker — exercises the bidirectional Zoho ↔ Nirvana sync pipeline end-to-end using the actual sync code path (real Zoho API calls, real Nirvana API calls, real Redis queue, real worker consumption).
+`./scripts/run_live_e2e.sh` is the canonical post-change and pre-deploy gate. It runs `scripts/e2e_nirvana_test.py` against the running worker — real Zoho API calls, real Nirvana API calls, real Redis queue, real worker consumption. Directions 1–3 drive the sync through `sync_task` jobs the worker consumes; directions 4–6 import and call the production `nirvana_poll_sweep()` directly rather than waiting up to 15 minutes for the cron.
 
 - **Run after:** any change to `app/`, any worker image rebuild, before merging a PR that touches sync logic.
-- **Current coverage (2026-10-21):** directions 1–3 pass — Zoho-initiated `create`, `update`, `complete` propagating to Nirvana. Directions 4–7 (Nirvana-initiated sync to Zoho) are not yet implemented in production code and the test exits with FAIL at direction 4. Tracking in a follow-up phase.
-- **Exit 0 today** = Zoho side is fully wired through to Nirvana. **Exit 1 today** = failure at or before direction 3, or direction 4 (not yet implemented). Cleans up after itself; safe to re-run.
-- **What it does NOT cover:** `orphan_sweep`. Passing this test does NOT justify lifting `ZTS_DISABLE_ORPHAN_SWEEP` — the kill-switch protects against `orphan_sweep` regression, which this test doesn't exercise. Lifting the switch still requires a separate dry-run of `orphan_sweep` against a known-good Nirvana account.
+- **Directions 1–3** — Zoho-initiated `create`, `update`, `complete` propagating to Nirvana.
+- **Direction 4** — **negative test.** A Nirvana-only task (created untagged, via the raw client) must stay isolated: no Zoho counterpart, no `sync_state` row. This enforces the Sync Origin Policy above. It is not a create test and must never be rewritten as one.
+- **Directions 5–7** — Nirvana `complete` → Zoho terminal Status, Nirvana `trash` → Zoho delete, Zoho delete → Nirvana delete, all through the real poll or the real `sync_task`.
+- **Exit 0** = all 7 directions asserted. **Exit 1** = at least one failed.
+- **Cleans up after itself**, including the `sync_state` rows it created. That cleanup is load-bearing, not hygiene: orphaned `sync_state` rows become deletion candidates the moment `ZTS_DISABLE_ORPHAN_SWEEP` is lifted.
+- **What it does NOT cover:** `orphan_sweep`. Passing this test does NOT justify lifting `ZTS_DISABLE_ORPHAN_SWEEP` — the kill-switch protects against `orphan_sweep` regression, which this test does not exercise. Lifting it additionally requires a dry-run of `orphan_sweep` observing a clean cycle twice in a row (Plan 10-08).
 
 ## Key Facts
 
