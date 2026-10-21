@@ -11,6 +11,13 @@ Two notification shapes exist:
     every decision the cycle made. The batching half of Phase 10; added
     after the 2026-10-20 incident sent 76 individual deletion emails in
     five minutes.
+  * notable_events — the severity filter applied to a cycle's lines BEFORE
+    they reach send_cycle_summary. Only deletions, per-task errors and
+    failed deletes are emailed; routine syncs (`updated`/`completed`) and
+    first-cycle pre-alerts are log-only. This is what makes "any mail means
+    something was deleted or broke" true — arming the 15-minute sweep
+    crons on 2026-10-21 turned the unfiltered summary into ~48 emails/hour,
+    which would have burned the Resend free daily quota.
 
 Resend only. There is deliberately no Telegram path: the worker runs in a
 container with no route to the host-level dashboard on port 4820, and
@@ -36,6 +43,44 @@ NOTIFICATION_RECIPIENT = "manuelkuhs@gmail.com"
 # produced 76 rows in one cycle; an unbounded table is its own hazard,
 # and the full detail is in the logs and the sync_events table anyway.
 CYCLE_SUMMARY_MAX_ROWS = 25
+
+# Severity tiers for cycle-summary lines. A line reaches email only if it
+# matches one of these prefixes; everything else stays in the structured
+# log and the sync_events table. Added 2026-10-21 after arming the sweep
+# crons turned the summary into a flood (~48 emails/hour) that would have
+# burned the Resend free daily quota.
+#
+# Copy these strings VERBATIM from app/worker/reconciler.py — a typo here
+# silently drops a deletion from the operator's inbox:
+#   :345  deleted Zoho ... moved to trash        (direction 6 trash walk)
+#   :956  deleted Nirvana ... missing/reassigned (orphan_sweep)
+#   :978  deleted Zoho ... missing               (orphan_sweep)
+#   :460  ERROR on Nirvana ...: <exc>            (per-task poll failure)
+#   :966  FAILED to delete Nirvana ...: <exc>    (delete attempt raised)
+#   :987  FAILED to delete Zoho ...: <exc>       (delete attempt raised)
+#
+# Log-only tiers, deliberately excluded:
+#   updated Zoho / completed Zoho  — routine sync
+#   first-cycle candidate Zoho     — pre-alert; the two-cycle guarantee means
+#                                      it either becomes a deletion (emailed)
+#                                      or resets. Silence loses nothing.
+#   sync_task action='failed' rows — out of scope; already in sync_events.
+NOTABLE_EVENT_PREFIXES = (
+    "deleted ",
+    "ERROR on Nirvana ",
+    "FAILED to delete ",
+)
+
+
+def notable_events(events: list[str]) -> list[str]:
+    """Return the subset of `events` worth emailing, preserving order.
+
+    Pure and side-effect free by design: the severity policy lives in one
+    named place, `send_cycle_summary` stays dumb (it receives a list and
+    applies only its empty/mute guards), and the call sites keep the FULL
+    list for their structured logs.
+    """
+    return [e for e in events if e.startswith(NOTABLE_EVENT_PREFIXES)]
 
 
 async def send_deletion_notification(subject: str, html: str) -> None:

@@ -10,7 +10,7 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.hash import canonical_hash
 from app.core.logging import get_logger
-from app.core.notifications import send_cycle_summary
+from app.core.notifications import notable_events, send_cycle_summary
 from app.db.models import SyncEvent, SyncState
 from app.nirvana.client import NirvanaAPIError, NirvanaNotFoundError, NirvanaRateLimitError
 from app.nirvana.normalise import nirvana_task_to_normalised
@@ -571,13 +571,15 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
         await upsert_kv(session, KV_NIRVANA_POLL_LAST_RUN, datetime.now(timezone.utc).isoformat())
         await session.commit()
 
-    # ONE email per poll cycle. Called on every cycle including empty
-    # ones — send_cycle_summary stays silent when `events` is empty and
-    # logs a heartbeat instead, which is cheaper than branching here.
+    # ONE email per poll cycle, and only when something was deleted or
+    # broke. `events` still holds every line; `notable` is the actionable
+    # subset. Filtering HERE rather than inside send_cycle_summary keeps the
+    # `enqueued`/`events` structured log below computed from the full list.
+    notable = notable_events(events)
     await send_cycle_summary(
         "nirvana_poll_sweep",
-        events,
-        f"[zts] nirvana_poll_sweep: {len(events)} event(s)",
+        notable,
+        f"[zts] nirvana_poll_sweep: {len(notable)} deletion(s)/error(s)",
     )
 
     # `enqueued` keeps its original meaning (decision lines that resulted in
@@ -835,10 +837,13 @@ async def orphan_sweep(ctx: dict) -> None:
         # must still report the work already done — that is precisely the
         # moment the operator most needs to see it. send_cycle_summary
         # never raises and is silent when `events` is empty (EDGE-6).
+        # As in the poll sweep, only deletions / errors / failed deletes
+        # are notable; a cycle of first-cycle candidates stays silent.
+        notable = notable_events(events)
         await send_cycle_summary(
             "orphan_sweep",
-            events,
-            f"[zts] orphan_sweep: {len(events)} event(s)",
+            notable,
+            f"[zts] orphan_sweep: {len(notable)} deletion(s)/error(s)",
         )
 
     # ------------------------------------------------------------------
