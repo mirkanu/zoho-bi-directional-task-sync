@@ -723,7 +723,23 @@ async def orphan_sweep(ctx: dict) -> None:
                     )
             except ZohoNotFoundError:
                 zoho_missing = True
-            except (ZohoRateLimitError, ZohoAPIError) as exc:
+            except (ZohoAuthError, ZohoRateLimitError, ZohoAPIError) as exc:
+                # ZohoAuthError MUST be caught here, not just the rate-limit
+                # and generic-API branches. It does NOT subclass ZohoAPIError
+                # (app/zoho/client.py), so before this it escaped the
+                # per-row handler, unwound the whole sweep, and — with the
+                # kill-switch lifted — would abort the run that carries the
+                # delete authority. A stale in-memory token is the realistic
+                # trigger: proactive_refresh_loop sleeps a fixed 50 min while
+                # the Zoho token lives 60 min, so the two drift apart and a
+                # cron landing near expiry 401s.
+                #
+                # SKIP is the only safe reading of a 401. Treating it as
+                # anything else — crash, or worse, "row is unreadable so it
+                # must be gone" — is how a detection failure becomes a
+                # deletion. sync_task already self-heals a 401 by refreshing
+                # and retrying (jobs.py); the next sweep picks the new token
+                # up via token_state.
                 log.warning(
                     "orphan_sweep_zoho_api_error",
                     zoho_task_id=state.zoho_task_id,

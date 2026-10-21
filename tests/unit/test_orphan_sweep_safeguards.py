@@ -261,6 +261,91 @@ async def test_orphan_sweep_matched_provider_two_cycles_to_delete(fresh_settings
 
 
 # ===========================================================================
+# Zoho auth failure (401) must SKIP, never count toward deletion
+# ===========================================================================
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_zoho_auth_error_skips_row(fresh_settings, monkeypatch):
+    """A 401 on the Zoho side must SKIP the row — not abort the sweep, and
+    not advance orphan_check_count.
+
+    ZohoAuthError does NOT subclass ZohoAPIError (app/zoho/client.py), so
+    before this handler was widened a stale token unwound the entire sweep
+    out of the per-row try. That is the shape that matters most now the
+    kill-switch is lifted: the run carrying delete authority dies instead
+    of completing. This test pins the row-skip and the zero-increment; a
+    regression to either is a regression toward the 2026-10-20 incident.
+    """
+    from app.worker.reconciler import orphan_sweep
+    from app.zoho.client import ZohoAuthError
+
+    monkeypatch.setenv("TASK_PROVIDER", "todoist")
+
+    state = _make_state(
+        zoho_task_id="Z1", todoist_task_id="T1", orphan_check_count=0, provider="todoist",
+    )
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoAuthError("401 Unauthorized"))
+    ctx["todoist_client"].fetch = AsyncMock(return_value=_healthy_todoist_task())
+    ctx["todoist_client"].delete = AsyncMock()
+    _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+
+    # Must not raise: the sweep completes with the row skipped.
+    await orphan_sweep(ctx)
+
+    # The external check must never even be reached for a skipped row.
+    ctx["todoist_client"].fetch.assert_not_awaited()
+
+    # No deletion, and critically: the counter was NOT advanced. Two
+    # consecutive 401s must never add up to a confirmed orphan.
+    mock_delete_zoho.assert_not_called()
+    ctx["todoist_client"].delete.assert_not_awaited()
+    assert state.orphan_check_count == 0
+
+
+@pytest.mark.asyncio
+async def test_orphan_sweep_zoho_auth_error_does_not_stop_later_rows(fresh_settings, monkeypatch):
+    """One row's 401 must not cost the sweep the rows after it. This is
+    the difference between 'the token was briefly stale' and 'the sweep
+    silently did nothing for the rest of the cycle' — the failure mode that
+    makes a clean sweep look clean when it was actually blind."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+    from app.zoho.client import ZohoAuthError
+
+    monkeypatch.setenv("TASK_PROVIDER", "todoist")
+
+    rows = [
+        _make_state(zoho_task_id="Z0", todoist_task_id="T0", orphan_check_count=0, provider="todoist"),
+        _make_state(zoho_task_id="Z1", todoist_task_id="T1", orphan_check_count=1, provider="todoist"),
+    ]
+    factory, sess = _mock_session_factory_with_rows(rows)
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    # First row 401s; second row is a genuinely missing Todoist task at
+    # count==1, so the two-cycle confirmation SHOULD delete it.
+    async def _get_task(zid):
+        if zid == "Z0":
+            raise ZohoAuthError("401 Unauthorized")
+        return _healthy_zoho_response(zid)
+
+    ctx["zoho_client"].get_task = AsyncMock(side_effect=_get_task)
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["todoist_client"].delete = AsyncMock()
+    _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+
+    await orphan_sweep(ctx)
+
+    # Z1 resolved and was handled; Z0 was skipped without incident.
+    assert mock_delete_zoho.await_count == 1
+    assert mock_delete_zoho.await_args.args[0] == "Z1"
+
+
+# ===========================================================================
 # First-cycle threshold alert
 # ===========================================================================
 
