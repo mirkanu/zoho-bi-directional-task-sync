@@ -937,10 +937,12 @@ async def test_orphan_sweep_last_run_updated(complete_env, monkeypatch):
 # ===========================================================================
 
 class _FakeSettings:
-    """Minimal stand-in for Settings — nirvana_poll_sweep only reads .task_provider."""
+    """Minimal stand-in for Settings — nirvana_poll_sweep only reads .task_provider
+    and the completion guard needs .zoho_terminal_statuses_list."""
 
     def __init__(self, task_provider: str) -> None:
         self.task_provider = task_provider
+        self.zoho_terminal_statuses_list = ["Completed"]
 
 
 def _make_nirvana_ctx():
@@ -1243,3 +1245,177 @@ async def test_sync_origin_policy_untagged_nirvana_task_is_invisible_to_poll(com
     # Sanity: the fixture really is untagged — if Nirvana ever started
     # returning tags in the payload, this test must be revisited.
     assert "tags" not in untagged
+
+
+# ---------------------------------------------------------------------------
+# Plan 10-02: trash walk + idempotence guard (direction 5 detection)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_second_walk_targets_zoho_tagged_trash(complete_env, monkeypatch):
+    """Completed Nirvana tasks leave the default walk; the poll must run a
+    SECOND walk scoped to tags=["Zoho"], state="trash" or it can never see a
+    completion (RESEARCH.md BLOCKER-3)."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+    calls: list[dict] = []
+
+    async def fake_walk(**kwargs):
+        calls.append(kwargs)
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-DONE"
+    state.last_hash = "stale_hash"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z-DONE", "Subject": "Finished",
+                                "Status": "In Progress", "Owner": {"id": "test-user-id"}}]}
+    )
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    trash_calls = [c for c in calls if c.get("state") == "trash"]
+    assert len(trash_calls) == 1, f"expected exactly one trash walk, got {calls!r}"
+    assert trash_calls[0]["tags"] == ["Zoho"], (
+        "the trash walk must keep the sync-origin policy filter"
+    )
+    mock_enqueue.assert_called_once()
+    assert mock_enqueue.call_args.args[1] == "Z-DONE"
+    assert mock_enqueue.call_args.kwargs.get("source") == "nirvana_poll"
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_skips_completion_when_zoho_already_terminal(complete_env, monkeypatch):
+    """Nirvana done=True + Zoho already at a terminal Status + no other
+    drift → no enqueue, no Zoho write. Without this guard the poll would
+    rewrite the same row every cycle."""
+    from app.worker.reconciler import nirvana_poll_sweep
+    from app.core.normalise import NormalisedTask
+    from app.core.hash import canonical_hash
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    # State hash deliberately stale so the naive comparison would enqueue.
+    state = MagicMock()
+    state.zoho_task_id = "Z-DONE"
+    state.last_hash = "stale_hash"
+
+    # Zoho is already terminal and agrees on every other field.
+    zoho_record = {"id": "Z-DONE", "Subject": "Finished", "Due_Date": None,
+                   "Priority": "High", "Status": "Completed",
+                   "Owner": {"id": "test-user-id"}}
+    ctx["zoho_client"].get_task = AsyncMock(return_value={"data": [zoho_record]})
+
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_completion_guard_survives_priority_placeholder(complete_env, monkeypatch):
+    """The guard must neutralise priority the same way
+    app.worker.jobs._execute_sync does for nirvana rows, or Nirvana's
+    placeholder priority makes every comparison mismatch and the guard
+    never fires."""
+    from app.worker.reconciler import nirvana_poll_sweep
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-DONE"
+    state.last_hash = "stale_hash"
+
+    zoho_record = {"id": "Z-DONE", "Subject": "Finished", "Due_Date": None,
+                   "Priority": "High",  # maps to Todoist priority 3, NOT Nirvana's placeholder 1
+                   "Status": "Completed",
+                   "Owner": {"id": "test-user-id"}}
+    ctx["zoho_client"].get_task = AsyncMock(return_value={"data": [zoho_record]})
+
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_guard_failure_does_not_swallow_divergence(complete_env, monkeypatch):
+    """If the Zoho terminal-status probe fails, fall through and enqueue —
+    never swallow a real completion because a guard check errored."""
+    from app.worker.reconciler import nirvana_poll_sweep
+    from app.zoho.client import ZohoAPIError
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+
+    async def fake_walk(**kwargs):
+        if kwargs.get("state") == "trash":
+            return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
+        return []
+
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+
+    state = MagicMock()
+    state.zoho_task_id = "Z-DONE"
+    state.last_hash = "stale_hash"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+    ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoAPIError("zoho down"))
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
+    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_called_once()
+    assert mock_enqueue.call_args.args[1] == "Z-DONE"
+
