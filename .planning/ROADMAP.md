@@ -48,7 +48,7 @@ Phases execute in numeric order: 1 → 2 → ... → 8 → 9
 |-------|-----------|-----------------|--------|-----------|
 | 1-8. (see CLAUDE.md) | v1.0 | 8/8 phases | Complete | 2010-05-01 |
 | 9. Nirvana TaskProvider | v1.1 | 0/7 | Complete | 2026-07-25 |
-| 10. Nirvana-initiated sync + notification batching | v1.1 | 5/8 | In Progress|  |
+| 10. Nirvana-initiated sync + notification batching | v1.1 | 7/8 | In Progress|  |
 
 #### Phase 10: Nirvana-initiated sync + notification batching
 **Goal**: Close the propagation asymmetry that hid direction 4 from the 2026-10-21 live test (Nirvana creates a task → Zoho gets it too), and stop the per-row notification flood that produced 76 deletion emails in five minutes during the 2026-10-20 incident. Result: Nirvana can initiate any of the 4 task actions and have them land in Zoho; both `orphan_sweep` and `nirvana_poll_sweep` emit one email per cycle, not one per row.
@@ -80,7 +80,7 @@ Plans:
 - [x] 10-06-PLAN.md — Refactor `nirvana_poll_sweep` to use `send_cycle_summary` (one email per cycle, table of events)
 
 **Wave 5** *(blocked on Wave 4 completion)*
-- [ ] 10-07-PLAN.md — Extend `scripts/e2e_nirvana_test.py` directions 4-7 to match the new production paths; run wrapper green
+- [x] 10-07-PLAN.md — Extend `scripts/e2e_nirvana_test.py` directions 4-7 to match the new production paths; run wrapper green
 
 **Wave 6** *(blocked on Wave 5 completion)*
 - [ ] 10-08-PLAN.md — Lift `ZTS_DISABLE_ORPHAN_SWEEP` once 10-07 is green AND a dry-run confirms Nirvana row survives full sweep cycle. **Also requires setting `ZTS_DISABLE_TRASH_DELETE=false`** — plan 10-03 added that switch (default DISABLED) because `ZTS_DISABLE_ORPHAN_SWEEP` does not reach the poll's trash walk. Gate item (c) is satisfied as of 2026-10-21: the 8 Zoho-tagged Nirvana trash rows were triaged — 5 completed (route to terminal Status), 3 hand-trashed (2 E2E leftovers + `mgt: should we offer trial? Austar`), and none of the 3 has a `sync_state` row, so lifting the switch today would delete zero Zoho tasks.
