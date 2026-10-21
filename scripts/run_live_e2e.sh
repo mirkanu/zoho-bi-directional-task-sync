@@ -33,7 +33,12 @@ set -euo pipefail
 
 cd /home/services/hetzner-vps
 
-timeout 600 docker compose run --rm --no-deps \
+# 900s, not 600s: direction 7 now drives TWO full in-process orphan_sweep
+# cycles once ZTS_DISABLE_ORPHAN_SWEEP is lifted, and each sweeps all ~83
+# sync_state rows. A `timeout` kill lands mid-try/finally and strands
+# sync_state rows this exact plan exists to eliminate — orphaned rows become
+# deletion candidates the moment the sweep is armed.
+timeout 900 docker compose run --rm --no-deps \
   -e PYTHONPATH=/app \
   -v /home/services/zoho-todoist-sync/scripts:/work \
   zoho-sync-worker \
