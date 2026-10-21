@@ -583,25 +583,62 @@ async def run_e2e() -> int:
         return 1
     finally:
         print("\n=== CLEANUP ===")
-        # Best-effort cleanup of any leftover test tasks
-        for nid in cleanup_nirvana_ids:
+
+        # 1. External tasks first — a live counterpart with no sync_state row
+        #    is exactly the shape orphan_sweep looks for.
+        for nid in created_nirvana_ids:
             try:
-                await task_provider.delete(nid)
+                await task_provider.delete(nid, notify=False)
                 print(f"  cleaned Nirvana {nid}")
             except Exception as e:
                 print(f"  could not clean Nirvana {nid}: {e}")
-        for zid in [zoho_id] if zoho_id else []:
+
+        for zid in created_zoho_ids:
             try:
-                await delete_zoho_task(zid, zoho_token)
+                await delete_zoho_task(zid, zoho_token, notify=False)
                 print(f"  cleaned Zoho {zid}")
             except Exception:
                 pass
-        for zid in cleanup_zoho_ids_after or []:
-            try:
-                await delete_zoho_task(zid, zoho_token)
-                print(f"  cleaned Zoho {zid}")
-            except Exception:
-                pass
+
+        # 2. sync_state rows LAST, and always. Leaving them behind is the
+        #    dangerous part: each run would strand a row whose Zoho task is now
+        #    gone, and the instant ZTS_DISABLE_ORPHAN_SWEEP is lifted those rows
+        #    become deletion candidates. On 2026-10-20 that path deleted 76 real
+        #    tasks. A test must never leave that state behind for the next run.
+        try:
+            async with sf() as session:
+                async with session.begin():
+                    removed = 0
+                    if created_zoho_ids:
+                        res = await session.execute(
+                            delete(SyncState).where(
+                                SyncState.zoho_task_id.in_(created_zoho_ids)
+                            )
+                        )
+                        removed += res.rowcount or 0
+                    if created_nirvana_ids:
+                        res = await session.execute(
+                            delete(SyncState).where(
+                                SyncState.external_task_id.in_(
+                                    [str(n) for n in created_nirvana_ids]
+                                )
+                            )
+                        )
+                        removed += res.rowcount or 0
+            print(f"  cleaned {removed} sync_state row(s) created by this run")
+        except Exception as e:
+            print(f"  WARNING: could not clean sync_state rows: {e}")
+
+        # 3. Prove the cleanup worked, so a partial failure is visible rather
+        #    than silent. A non-empty result here is the exact state that turns
+        #    into a deletion storm once the kill-switch is lifted.
+        try:
+            leftovers = await sync_state_rows_for(created_zoho_ids, created_nirvana_ids, sf)
+            if leftovers:
+                print(f"  WARNING: sync_state rows still present after cleanup: {leftovers!r}")
+        except Exception as e:
+            print(f"  (could not verify sync_state cleanup: {e})")
+
         await nirvana.close()
         await task_provider.close()
         await redis.aclose()
