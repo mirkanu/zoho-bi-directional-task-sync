@@ -7,6 +7,14 @@ def _make_reconciler_ctx():
     """Build a minimal arq ctx dict for reconcile_sweep (cron, no job_try)."""
     mock_redis = AsyncMock()
     mock_redis.enqueue_job = AsyncMock(return_value=MagicMock())
+    # The Phase 10 plan 03 ordering guard reads zts:processed:{provider}:{id}
+    # before any orphan delete. An unset AsyncMock.get() returns a TRUTHY
+    # MagicMock, which would make the guard fire in EVERY orphan test and
+    # silently skip the deletions they exist to assert. Default to "not
+    # processed"; a test that wants the guard to fire overrides .get
+    # per-test with AsyncMock(return_value="1").
+    mock_redis.get = AsyncMock(return_value=None)
+    mock_redis.set = AsyncMock(return_value=True)
     return {
         "redis": mock_redis,
         "session_factory": MagicMock(),

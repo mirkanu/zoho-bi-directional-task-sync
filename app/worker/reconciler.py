@@ -434,6 +434,7 @@ async def _process_nirvana_task(
         is_trashed=is_trashed,
     )
     await enqueue_sync(redis, state.zoho_task_id, defer_secs=0, source="nirvana_poll")
+    await _mark_poll_processed(ctx, state.provider, state.external_task_id)
     return (
         f"completed Zoho {state.zoho_task_id} <- Nirvana {nirvana_id}"
         if norm.is_completed
@@ -738,6 +739,9 @@ async def orphan_sweep(ctx: dict) -> None:
                         defer_secs=0,
                         source="orphan_drift",
                     )
+                    await _mark_poll_processed(
+                        ctx, state.provider, state.external_task_id
+                    )
                 continue
     
             # ------------------------------------------------------------------
@@ -842,6 +846,41 @@ async def _handle_orphan(
     "completed" — a swallowed delete must not look like a successful one
     in the cycle summary the operator reads.
     """
+    # ------------------------------------------------------------------
+    # ORDERING GUARD (Phase 10 plan 03).
+    #
+    # nirvana_poll_sweep runs at :00,:15,:30,:45 and orphan_sweep at :00, so
+    # they collide at the top of every hour; arq's max_jobs=10 lets them run
+    # concurrently against the same sync_state rows. When the poll has already
+    # acted on a row this cycle (enqueued a sync, or deleted both sides on a
+    # trash signal), the orphan path must NOT also act on it — that is how a
+    # detection failure becomes a second, conflicting deletion.
+    #
+    # The stamp expires after 30 minutes, comfortably before the next hourly
+    # orphan_sweep, so a genuinely orphaned row is still resolved on schedule.
+    # ------------------------------------------------------------------
+    redis = ctx.get("redis")
+    already_handled = None
+    if redis is not None:
+        try:
+            already_handled = await redis.get(
+                _processed_key(state.provider, state.external_task_id)
+            )
+        except Exception as exc:
+            # Redis unavailable: fail OPEN. The guard is a de-dup optimisation;
+            # the two-cycle confirmation in orphan_sweep is the real safety net.
+            already_handled = None
+            log.warning("orphan_processed_check_failed", error=str(exc))
+
+    if already_handled:
+        log.info(
+            "orphan_skipped_poll_processed",
+            zoho_task_id=state.zoho_task_id,
+            external_task_id=state.external_task_id,
+            provider=state.provider,
+        )
+        return
+
     session_factory = ctx["session_factory"]
 
     if zoho_missing:

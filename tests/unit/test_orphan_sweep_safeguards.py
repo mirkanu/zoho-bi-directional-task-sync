@@ -19,6 +19,12 @@ def _make_reconciler_ctx():
     """Minimal arq ctx dict for orphan_sweep."""
     mock_redis = AsyncMock()
     mock_redis.enqueue_job = AsyncMock(return_value=MagicMock())
+    # Phase 10 plan 03: the ordering guard in _handle_orphan reads
+    # zts:processed:{provider}:{id} before any delete. An unset
+    # AsyncMock.get() returns a TRUTHY MagicMock and would make every test
+    # in this file silently skip _handle_orphan. Default to "not processed".
+    mock_redis.get = AsyncMock(return_value=None)
+    mock_redis.set = AsyncMock(return_value=True)
     return {
         "redis": mock_redis,
         "session_factory": MagicMock(),
