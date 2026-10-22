@@ -48,20 +48,20 @@ Phases execute in numeric order: 1 → 2 → ... → 8 → 9
 |-------|-----------|-----------------|--------|-----------|
 | 1-8. (see CLAUDE.md) | v1.0 | 8/8 phases | Complete | 2010-05-01 |
 | 9. Nirvana TaskProvider | v1.1 | 0/7 | Complete | 2026-07-25 |
-| 10. Nirvana-initiated sync + notification batching | v1.1 | 7/8 | In Progress|  |
+| 10. Nirvana-initiated sync + notification batching | v1.1 | 8/8 | Complete | 2026-10-22 |
 
 #### Phase 10: Nirvana-initiated sync + notification batching
 **Goal**: Close the propagation asymmetry that hid direction 4 from the 2026-10-21 live test (Nirvana creates a task → Zoho gets it too), and stop the per-row notification flood that produced 76 deletion emails in five minutes during the 2026-10-20 incident. Result: Nirvana can initiate any of the 4 task actions and have them land in Zoho; both `orphan_sweep` and `nirvana_poll_sweep` emit one email per cycle, not one per row.
 **Depends on**: Phase 9 (Nirvana TaskProvider), quick task 261020-ljh (NirvanaClient cursor + 3-cycle confirm + kill-switch), quick task 261021-fix-e2e (live test wrapper that proves directions 1-3 green today).
 **Success Criteria** (what must be TRUE):
-  1. A Nirvana task created with no matching `sync_state` row is detected by `nirvana_poll_sweep`, gets a fresh Zoho task created, and both sides are linked via `sync_state` (zoho_task_id ↔ external_task_id ↔ provider='nirvana').
+  1. ~~A Nirvana task created with no matching `sync_state` row gets a fresh Zoho task created.~~ **SUPERSEDED 2026-10-21 by the sync-origin policy**: Nirvana-created tasks NEVER auto-create in Zoho counterparts. The criterion is inverted and is now pinned by a negative test — an untagged Nirvana task produces no Zoho counterpart and no `sync_state` row. The poll's `tags=["Zoho"]` filter and `state is None: continue` branch enforce this.
   2. A Nirvana task marked `done=True` propagates to Zoho as a terminal Status update (e.g. `Completed`), via the same loop-prevention-hash path used for ordinary updates.
   3. A Nirvana task moved to `state='trash'` deletes the linked Zoho task (verifies the existing path on rows that have a `sync_state` row; hardens the trash-edge for recently-completed tasks).
   4. `app/core/notifications.py` exposes a `send_cycle_summary(channel, lines, subject)` helper that fires ONE Resend email per call (Telegram half of SC-4 dropped per 2026-10-21 user decision — worker container has no route to host-level dashboard) — accumulating rows during a cycle and emitting one batched email at the end.
   5. `app/worker/reconciler.py::orphan_sweep` collects every per-row deletion into one cycle-summary call, replacing the per-row `send_deletion_notification` invocations.
   6. `app/worker/reconciler.py::nirvana_poll_sweep` does the same — one cycle-summary email per sweep instead of per-row.
   7. `./scripts/run_live_e2e.sh` exits 0 against the live Hetzner infra, ending with `=== ALL 7 DIRECTION TESTS PASSED ===`.
-  8. `ZTS_DISABLE_ORPHAN_SWEEP=` emptied in the shared env file and the worker is force-recreated — gated on (a) success criterion 7 green, (b) a real dry-run of `orphan_sweep` observing at least one Nirvana row surviving a full sweep cycle (no first-cycle-threshold alert fired).
+  8. `ZTS_DISABLE_ORPHAN_SWEEP=false` in the shared env file and the worker is force-recreated — gated on (a) success criterion 7 green, (b) a real dry-run of `orphan_sweep` observing at least one Nirvana row surviving a full sweep cycle (no first-cycle-threshold alert fired). **Note the value is `false`, not an empty value:** the field is typed `bool` in `app/core/config.py` and `Settings()` is instantiated at import time, so `ZTS_DISABLE_ORPHAN_SWEEP=` raises `ValidationError` and crashes the worker on startup. This criterion also required `ZTS_DISABLE_TRASH_DELETE=false`, since `ZTS_DISABLE_ORPHAN_SWEEP` does not reach the poll's trash walk. **Met 2026-10-21; verified end-to-end 2026-10-22 with all 7 directions green against both armed delete paths.**
 **Plans**: 8 plans
 
 Plans:
@@ -83,4 +83,4 @@ Plans:
 - [x] 10-07-PLAN.md — Extend `scripts/e2e_nirvana_test.py` directions 4-7 to match the new production paths; run wrapper green
 
 **Wave 6** *(blocked on Wave 5 completion)*
-- [ ] 10-08-PLAN.md — Lift `ZTS_DISABLE_ORPHAN_SWEEP` once 10-07 is green AND a dry-run confirms Nirvana row survives full sweep cycle. **Also requires setting `ZTS_DISABLE_TRASH_DELETE=false`** — plan 10-03 added that switch (default DISABLED) because `ZTS_DISABLE_ORPHAN_SWEEP` does not reach the poll's trash walk. Gate item (c) is satisfied as of 2026-10-21: the 8 Zoho-tagged Nirvana trash rows were triaged — 5 completed (route to terminal Status), 3 hand-trashed (2 E2E leftovers + `mgt: should we offer trial? Austar`), and none of the 3 has a `sync_state` row, so lifting the switch today would delete zero Zoho tasks.
+- [x] 10-08-PLAN.md — **LIFTED 2026-10-21, verified 2026-10-22.** `ZTS_DISABLE_ORPHAN_SWEEP=false`, `ZTS_DISABLE_TRASH_DELETE=false`, `ZTS_DISABLE_NOTIFICATIONS=false` — all three armed. Gates satisfied: (a) live E2E green, (b) read-only shadow dry-run showed 0 flagged rows across independent cycles, (c) the 8 Zoho-tagged trash rows triaged. **Verification run 2026-10-22** with both delete switches armed: `./scripts/run_live_e2e.sh` exits `0`, all 7 directions pass, D6 and D7 take the *deleted* branch rather than *preserved-by-switch* — D6 `Zoho 741520000018448001 deleted after Nirvana ... was trashed`, D7 `Nirvana ... gone after Zoho 741520000018436002 delete` with the twin surviving cycle 1 (two-cycle confirmation intact). 23 natural cron cycles since the lift, every one `first_cycle_count: 0`, zero `orphan_first_cycle`, zero `orphan_resolved`, zero threshold alerts. `sync_state` 83 rows before and after, all at `orphan_check_count=0`; all 4 E2E-created Zoho tasks 404. Both switches reverted to `true` remain a ~90-second abort path documented in CLAUDE.md.

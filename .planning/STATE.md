@@ -3,14 +3,14 @@ gsd_state_version: 1.0
 milestone: v1.1
 milestone_name: Nirvana Provider
 current_phase: 10
-status: active
-last_updated: "2026-10-21T19:05:00.000Z"
+status: complete
+last_updated: "2026-10-22T17:45:00.000Z"
 progress:
   total_phases: 2
-  completed_phases: 1
+  completed_phases: 2
   total_plans: 15
-  completed_plans: 14
-  percent: 93
+  completed_plans: 15
+  percent: 100
 ---
 
 # Project State: zoho-todoist-sync
@@ -29,13 +29,49 @@ Phase 9 is informed by three validated spikes in `.planning/spikes/` (001-003): 
 - Phase 9 added: Nirvana TaskProvider — replace Todoist with Nirvana as the sync target behind a TaskProvider abstraction, based on validated spikes 001-003
 - Phase 10 added: Nirvana-initiated sync + notification batching — close the propagation asymmetry hidden by the 2026-10-21 live test (Nirvana creates → Zoho gets it) and stop the per-row email flood that produced 76 deletion emails on 2026-10-20. 8 plans; depends on Phase 9 + quick tasks 261020-ljh and 261021-fix-e2e.
 
-### Two delete paths now exist — and only one of them has a kill-switch
+### Both delete paths are now ARMED — plan 10-08 lifted both switches (2026-10-21, verified 2026-10-22)
 
-`ZTS_DISABLE_ORPHAN_SWEEP` guards **only** `orphan_sweep()`. It does **not** reach `nirvana_poll_sweep`'s trash walk, so plan 10-03 added a second, distinct switch: `ZTS_DISABLE_TRASH_DELETE` (default **true** = disabled). Until an operator sets it to false, a Nirvana task moved to trash is logged as `nirvana_trash_delete_disabled` and left completely untouched. Plan 10-08 is the plan that lifts it, and it must lift BOTH switches.
+`ZTS_DISABLE_ORPHAN_SWEEP` guards **only** `orphan_sweep()`. It never reached `nirvana_poll_sweep`'s trash walk, so plan 10-03 added a second, distinct switch: `ZTS_DISABLE_TRASH_DELETE` (code default `true` = disabled). Both are now `false` in `/home/services/.env.production` (lines 224 and 225), user-approved, and `ZTS_DISABLE_NOTIFICATIONS=false` (line 232) with the `notable_events()` severity filter live. Both switches are asserted `false` via `docker exec zoho-sync-worker printenv` before and after every 10-08 operation.
 
-Direction 6 is now authoritative in code: a linked Nirvana task in the `state="trash"` walk deletes its Zoho twin, drops the `sync_state` row, and writes `SyncEvent(action='trash')`. The exception is trash + `done=True` — Nirvana auto-trashes on completion, so those get a terminal Zoho Status instead of a deletion. A Redis-backed ordering guard (`zts:processed:{provider}:{id}`, 30-min TTL, fails open) stops `orphan_sweep` and the poll from both acting on the same row in the same cycle.
+**This is the most dangerous configuration in the project.** Both sweeps now have real delete authority over live Zoho CRM records. The rollback is a ~90-second path: set the switch to `true`, `docker compose up -d --force-recreate zoho-sync-worker`, confirm `orphan_sweep_kill_switch_on` in the logs. Documented in `CLAUDE.md` under "Delete kill-switches — ALL LIFTED (armed)". Setting any of the three to an EMPTY value crashes the worker (`bool` field + `Settings()` at import time) — use `false`, never `""`.
 
-**Live trash inventory triaged 2026-10-21 (Plan 10-08 gate item (c), satisfied):** 8 Zoho-tagged trashed Nirvana tasks — 5 completed (→ terminal Status), 3 hand-trashed (2 E2E leftovers + `mgt: should we offer trial? Austar`). Only 2 of the 8 have a `sync_state` row and both are `done=True`, so lifting the switch today would delete **zero** Zoho tasks.
+**Lift gates (all satisfied):** (a) live E2E green; (b) a read-only shadow dry-run over all 83 `sync_state` rows reported `healthy_nirvana: 25`, `healthy_todoist: 58`, "no rows would be flagged", `threshold check passed (0 <= 5)` — exit 0, and re-run 2026-10-22 with the same result immediately before the E2E; (c) the 8 Zoho-tagged trash rows triaged 2026-10-21 (5 completed → terminal Status, 3 hand-trashed, none with a `sync_state` row, so the lift would delete zero tasks).
+
+**Pre/post `sync_state` row counts — the deletion yardstick:**
+
+| Provider | Pre-lift / pre-E2E | Post-E2E | Change |
+|---------|--------------------|----------|--------|
+| nirvana | 25 | 25 | 0 |
+| todoist | 58 | 58 | 0 |
+| **total** | **83** | **83** | **0** |
+
+All 83 rows sat at `orphan_check_count=0` before and after.
+
+**Two consecutive real cycles required; 23 observed.** Every `orphan_sweep_complete` since the lift reads `row_count: 83, first_cycle_count: 0`. Zero `orphan_first_cycle`, zero `orphan_resolved`, zero `orphan_sweep_first_cycle_threshold_exceeded`, zero `orphan_sweep_kill_switch_on` (the last confirms the sweep is armed, not short-circuiting).
+
+Direction 6 is authoritative in code: a linked Nirvana task in the `state="trash"` walk deletes its Zoho twin, drops the `sync_state` row, and writes `SyncEvent(action='trash')`. The exception is trash + `done=True` — Nirvana auto-trashes on completion, so those get a terminal Zoho Status instead of a deletion. A Redis-backed ordering guard (`zts:processed:{provider}:{id}`, 30-min TTL, fails open) stops `orphan_sweep` and the poll from both acting on the same row in the same cycle.
+
+### Phase 10 closed — all 7 E2E directions pass against armed delete switches
+
+`./scripts/run_live_e2e.sh` exits `0` with `=== ALL 7 DIRECTION TESTS PASSED ===` (2026-10-22). The switch-aware D6/D7 fixtures took the **deleted** branch, which is the verification that justified the lift:
+
+```
+OK — Zoho 741520000018448001 deleted after Nirvana 01a164b2-f7f2-7eed-9ffb-10d5e817f477 was trashed
+OK — Nirvana 01a164b3-2bc8-7779-807a-812bbcf80b2a gone after Zoho 741520000018436002 delete
+```
+
+D7's in-process `orphan_sweep` cycles produced exactly the expected signature and nothing more — cycle 1 flagged only the test's own row (`zoho_missing: true, provider: nirvana, required_cycles: 2`), and the test hard-asserts the twin survived cycle 1 before cycle 2 deleted it, so a regression to first-miss deletion would fail the suite:
+
+```
+orphan_first_cycle       zoho_task_id=741520000018436002  (the test's own pair)
+orphan_sweep_complete    row_count=86  first_cycle_count=1
+orphan_resolved          zoho_task_id=741520000018436002
+orphan_sweep_complete    row_count=86  first_cycle_count=0
+```
+
+Residue after the run: 0 rows in live Nirvana tagged `E2E-NV`; all 4 E2E-created Zoho tasks return 404; `sync_state` back to 83. The 36 `E2E-NV-*` rows in **Nirvana trash** are expected — `state="trash"` is the only delete primitive the Nirvana API exposes, and they carry no `sync_state` row so `orphan_sweep` cannot see them.
+
+`send_cycle_summary` is Resend-only (the Telegram half was dropped per the 2026-10-21 user decision — the worker container has no route to the host dashboard). Severity filtering lives in `notable_events()`; `send_cycle_summary` stays dumb and the structured log still reports the full event count.
 
 ### Quick Tasks Completed
 
