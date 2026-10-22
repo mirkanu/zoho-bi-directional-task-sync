@@ -27,7 +27,7 @@ Phase 9 is informed by three validated spikes in `.planning/spikes/` (001-003): 
 ### Roadmap Evolution
 
 - Phase 9 added: Nirvana TaskProvider — replace Todoist with Nirvana as the sync target behind a TaskProvider abstraction, based on validated spikes 001-003
-- Phase 10 added: Nirvana-initiated sync + notification batching — close the propagation asymmetry hidden by the 2026-10-21 live test (Nirvana creates → Zoho gets it) and stop the per-row email flood that produced 76 deletion emails on 2026-10-20. 8 plans; depends on Phase 9 + quick tasks 261020-ljh and 261021-fix-e2e.
+- Phase 10 added: Nirvana-initiated sync + notification batching — stop the per-row email flood that produced 76 deletion emails on 2026-10-20, and propagate Nirvana-side completion (direction 5) and trash (direction 6) for tasks already linked to a Zoho twin. 8 plans; depends on Phase 9 + quick tasks 261020-ljh and 261021-fix-e2e. **Note:** the original goal text said "Nirvana creates → Zoho gets it"; that is superseded by the 2026-10-21 sync-origin policy — Nirvana-created tasks never auto-create in Zoho.
 
 ### Both delete paths are now ARMED — plan 10-08 lifted both switches (2026-10-21, verified 2026-10-22)
 

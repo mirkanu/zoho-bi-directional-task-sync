@@ -252,6 +252,15 @@ async def _process_nirvana_task(
         state = result.scalar_one_or_none()
 
     if state is None:
+        # SYNC ORIGIN POLICY (user-stated 2026-10-21, see CLAUDE.md):
+        # a Nirvana task with no sync_state row is NOT ours. It was created in
+        # Nirvana, it has no Zoho twin, and it must stay that way — returning
+        # here is what stops the poll from ever auto-creating a Zoho task.
+        # Together with the tags=["Zoho"] filter above, this is the whole
+        # enforcement surface. Do NOT widen the poll scope and do NOT add a
+        # Nirvana->Zoho CREATE branch; Plan 10-01 exists to lock this shut and
+        # tests/unit/test_reconciler.py holds three negative tests that fail if
+        # either guard is removed.
         log.debug("nirvana_poll_sweep_unmatched_task", nirvana_id=nirvana_id)
         return None
 
@@ -264,10 +273,16 @@ async def _process_nirvana_task(
     # signal of a deliberate Nirvana delete — never an inference from
     # "the other walk didn't return it". This branch REPLACES the implicit
     # edge (trashed -> NirvanaNotFoundError -> orphan_sweep's two-cycle
-    # "missing" detector -> deletion), so a trashed row is handled here and
-    # ONLY here. That implicit edge is the same shape as the 2026-07-28 (64
-    # tasks) and 2026-10-20 (76 tasks) incidents: a detection failure
-    # converted into a deletion by the two-cycle confirmation.
+    # "missing" detector -> deletion), so a trashed row is normally handled
+    # here and not again by orphan_sweep. It is not an absolute exclusivity:
+    # if THIS walk errors on a row, orphan_sweep's two-cycle detector remains a
+    # live fallback. That is deliberate fail-safe behaviour — a transient
+    # failure must not permanently strand a trashed task. What must never
+    # happen is both paths racing to delete the same row in the same cycle;
+    # the ORPHAN_PROCESSED_KEY_PREFIX stamp is what prevents that.
+    # This is the same shape as the 2026-07-28 (64 tasks) and 2026-10-20
+    # (76 tasks) incidents: a detection failure converted into a deletion by
+    # the two-cycle confirmation.
     #
     # EXCEPTION — done AND trashed. Completing a Nirvana task moves it
     # into trash, so trash alone does not distinguish "deleted" from
