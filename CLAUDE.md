@@ -35,15 +35,63 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
 
 ## Live E2E Test
 
-`./scripts/run_live_e2e.sh` is the canonical post-change and pre-deploy gate. It runs `scripts/e2e_nirvana_test.py` against the running worker — real Zoho API calls, real Nirvana API calls, real Redis queue, real worker consumption. Directions 1–3 drive the sync through `sync_task` jobs the worker consumes; directions 4–6 import and call the production `nirvana_poll_sweep()` directly rather than waiting up to 15 minutes for the cron.
+`./scripts/run_live_e2e.sh` is the canonical post-change and pre-deploy gate. It runs `scripts/e2e_nirvana_test.py` against the running worker — real Zoho API calls, real Nirvana API calls, real Redis queue, real worker consumption. Directions 1–3 drive the sync through `sync_task` jobs the worker consumes; directions 4–6 import and call the production `nirvana_poll_sweep()` directly, and direction 7 additionally drives the production `orphan_sweep()` twice, rather than waiting up to 15 min / 60 min for the cron.
 
 - **Run after:** any change to `app/`, any worker image rebuild, before merging a PR that touches sync logic.
-- **Directions 1–3** — Zoho-initiated `create`, `update`, `complete` propagating to Nirvana.
-- **Direction 4** — **negative test.** A Nirvana-only task (created untagged, via the raw client) must stay isolated: no Zoho counterpart, no `sync_state` row. This enforces the Sync Origin Policy above. It is not a create test and must never be rewritten as one.
-- **Directions 5–7** — Nirvana `complete` → Zoho terminal Status, Nirvana `trash` → Zoho delete, Zoho delete → Nirvana delete, all through the real poll or the real `sync_task`.
+- **Current coverage (2026-10-22, Phase 10 closed): all 7 directions pass.** The suite exits `0` with `=== ALL 7 DIRECTION TESTS PASSED ===`. Verified against the armed delete switches — directions 6 and 7 assert real deletions, not "preserved by kill-switch".
+
+| # | Direction | Drives via | Asserts |
+|---|-----------|------------|---------|
+| 1 | Zoho → Nirvana CREATE | `enqueue_job("sync_task", zid)` | `sync_state` links; Nirvana title mirrors Subject |
+| 2 | Zoho → Nirvana UPDATE | `enqueue_job("sync_task", zid)` | Nirvana title picks up the edit |
+| 3 | Zoho → Nirvana COMPLETE | `enqueue_job("sync_task", zid)` | Nirvana `done=True` |
+| 4 | **Nirvana-only task stays isolated — NEGATIVE test** | `nirvana_poll_sweep(ctx)` in-process | untagged Nirvana UUID produces no Zoho counterpart and no `sync_state` row |
+| 5 | Nirvana → Zoho COMPLETE | `nirvana_poll_sweep(ctx)` in-process | Zoho `Status == ZOHO_TERMINAL_STATUSES[0]`; regression guard that a `done=True AND trashed` row routes to Status, never Delete |
+| 6 | Nirvana → Zoho DELETE | `nirvana_poll_sweep(ctx)` in-process | Zoho task **is gone** after the Nirvana twin is trashed |
+| 7 | Zoho → Nirvana DELETE | `enqueue_job("sync_task", zid)` + two in-process `orphan_sweep` cycles | Nirvana twin survives cycle 1, **is gone** after cycle 2 — pins the two-cycle confirmation |
+
 - **Exit 0** = all 7 directions asserted. **Exit 1** = at least one failed.
-- **Cleans up after itself**, including the `sync_state` rows it created. That cleanup is load-bearing, not hygiene: orphaned `sync_state` rows become deletion candidates the moment `ZTS_DISABLE_ORPHAN_SWEEP` is lifted.
-- **What it does NOT cover:** `orphan_sweep`. Passing this test does NOT justify lifting `ZTS_DISABLE_ORPHAN_SWEEP` — the kill-switch protects against `orphan_sweep` regression, which this test does not exercise. Lifting it additionally requires a dry-run of `orphan_sweep` observing a clean cycle twice in a row (Plan 10-08).
+- **Direction 4 is a negative test, not a create test, and must never be rewritten as one.** It is the executable pin of the Sync Origin Policy above. Its fixture goes through the RAW Nirvana client (`nirvana.create_tasks`), never `task_provider.create`, because the writer applies `BASE_TAGS` and a tagged fixture would make the assertion pass while the policy was broken.
+- **Cleans up after itself**, including the `sync_state` rows it created. That cleanup is load-bearing, not hygiene: orphaned `sync_state` rows become deletion candidates the moment `ZTS_DISABLE_ORPHAN_SWEEP` is lifted. The `finally` block deletes external tasks first (a live counterpart without a `sync_state` row is exactly the shape `orphan_sweep` hunts for), then rows by both `zoho_task_id` and `external_task_id`, then re-queries and prints a loud WARNING if anything survived. Verified: 83 `sync_state` rows before and after a run, all at `orphan_check_count=0`.
+- **Residue note:** the test soft-deletes Nirvana tasks into `state="trash"` — the only delete primitive the Nirvana API exposes — so `E2E-NV-*` rows accumulate in Nirvana trash across runs. Zero `E2E-NV-*` tasks exist in live state, and trash-resident Nirvana tasks carry no `sync_state` row, so `orphan_sweep` (which iterates `sync_state`) cannot see them. Cosmetic, not a sync hazard.
+- **Unit suite** (separate, fast, no network): `/tmp/zts-run-tests.sh`. Expected: **440 passed, 2 failed** — `test_sender_overridden_by_env_var` and `test_orphan_sweep_first_cycle_threshold_alert_emitted` are known env-pollution failures that each pass in isolation. The wrapper deliberately does NOT source `/home/services/.env.production`; the real env's production switches would leak into the suite.
+
+## Delete kill-switches — ALL LIFTED (armed)
+
+Both delete paths are now **live** against real Zoho CRM records. This is the most dangerous configuration in this project: a bug in either sweep deletes real user data, recoverable only from Zoho's Recycle Bin.
+
+| Switch | Code default | Guards | Live state |
+|--------|--------------|--------|-----------|
+| `ZTS_DISABLE_ORPHAN_SWEEP` | `false` | `orphan_sweep()` only — does **not** reach the poll's trash walk | `false` (armed) |
+| `ZTS_DISABLE_TRASH_DELETE` | `true` | the poll's `state="trash"` walk that deletes a linked Zoho twin | `false` (armed) |
+| `ZTS_DISABLE_NOTIFICATIONS` | `false` | ALL Resend email, including deletions and real errors | `false` (email on) |
+
+They were ON from 2026-10-20 until Phase 10 closed what made them necessary: the `NirvanaClient` parser bug (API returns `result.groups[].tasks`, not `result.tasks`), the completion/trash detection edge, and the per-row notification flood. The lift was gated on a green live E2E, a read-only shadow dry-run showing zero flagged rows across independent cycles, and a triage of the Zoho-tagged trash inventory.
+
+**If `orphan_first_cycle` or `orphan_sweep_first_cycle_threshold_exceeded` appears in the worker logs, something is failing to see rows that exist** — exactly how the 2026-10-20 incident deleted 76 real Zoho tasks. Set the switch back to `true` and recreate before the next hourly tick converts a first-cycle signal into deletions:
+
+```sh
+# edit /home/services/.env.production: ZTS_DISABLE_ORPHAN_SWEEP=false -> true
+docker compose --project-directory /home/services/hetzner-vps \
+  -f /home/services/hetzner-vps/docker-compose.yml up -d --force-recreate zoho-sync-worker
+docker exec zoho-sync-worker printenv ZTS_DISABLE_ORPHAN_SWEEP   # expect: true
+```
+
+A changed `.env.production` requires `--force-recreate`; a plain `up -d` will not pick it up.
+
+**Remaining safeguards, all live:** two-cycle confirmation (three for rows whose `provider` differs from the active one), the first-cycle threshold alert (`ZTS_ORPHAN_FIRST_CYCLE_ALERT_THRESHOLD`, default 5), and the Redis ordering guard `zts:processed:{provider}:{external_task_id}` (30-min TTL, fails open) that stops `orphan_sweep` and `nirvana_poll_sweep` from both acting on a row in the same cycle.
+
+**Setting any of these to an EMPTY value crashes the worker** — all three are typed `bool` in `app/core/config.py`, and `Settings()` is instantiated at import time. Use `false`, never `""`.
+
+## Notification severity filter
+
+`ZTS_DISABLE_NOTIFICATIONS` is a blunt mute: it silences deletions and real errors too. The severity policy lives in `notable_events()` (`app/core/notifications.py`), applied at both `send_cycle_summary` call sites:
+
+```python
+NOTABLE_EVENT_PREFIXES = ("deleted ", "ERROR on Nirvana ", "FAILED to delete ")
+```
+
+Only deletions, per-task errors, and failed deletes reach email. Routine `updated` / `completed` lines and first-cycle candidates are **log-only** — the structured log still reports the FULL event count, so nothing is lost, it just stops emailing. `send_cycle_summary` itself stays dumb (empty/mute guards only); `notable_events` is pure and side-effect free, so the policy has exactly one home.
 
 ## Key Facts
 
