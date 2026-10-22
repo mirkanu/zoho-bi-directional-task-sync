@@ -28,6 +28,8 @@ from __future__ import annotations
 
 from html import escape
 
+import re
+
 import resend
 
 from app.core.config import get_settings
@@ -83,6 +85,51 @@ def notable_events(events: list[str]) -> list[str]:
     return [e for e in events if e.startswith(NOTABLE_EVENT_PREFIXES)]
 
 
+# Zoho task ids are 18-digit numerics and always appear in an event line
+# immediately after the word "Zoho ". Extracted defensively: a line that does
+# not match renders as plain text rather than raising, because a notification
+# must never be the thing that breaks a sweep (EDGE-6).
+_ZOHO_ID_RE = re.compile(r"\bZoho (\d{6,})")
+
+
+def zoho_task_url(zoho_task_id: str) -> str | None:
+    """Deep link to a Zoho CRM task, or None when the org id is unset.
+
+    Reuses the same base as app/nirvana/description.py so a link in an email
+    lands on exactly the URL the task's own description field carries.
+    """
+    settings = get_settings()
+    if not settings.zoho_org_id or not zoho_task_id:
+        return None
+    return (
+        f"https://crm.zoho.eu/crm/{settings.zoho_org_id}"
+        f"/tab/Tasks/{zoho_task_id}"
+    )
+
+
+def summarise_events(channel: str, lines: list[str]) -> str:
+    """Build an email subject a human can triage from the inbox list alone.
+
+    Counting by category rather than lumping everything into "N event(s)" is
+    the whole point: a subject reading "2 deletions, 1 error" tells you
+    whether to worry before you open it.
+    """
+    deletions = sum(1 for e in lines if e.startswith("deleted "))
+    errors = sum(
+        1
+        for e in lines
+        if e.startswith(("ERROR on Nirvana ", "FAILED to delete "))
+    )
+    parts = []
+    if deletions:
+        parts.append(f"{deletions} deletion{'' if deletions == 1 else 's'}")
+    if errors:
+        parts.append(f"{errors} error{'' if errors == 1 else 's'}")
+    if not parts:
+        parts.append("no notable events")
+    return f"[zts] {channel}: {', '.join(parts)}"
+
+
 async def send_deletion_notification(subject: str, html: str) -> None:
     """Fire-and-forget Resend email. EDGE-6: failure logged, NOT re-raised."""
     try:
@@ -103,27 +150,37 @@ async def send_deletion_notification(subject: str, html: str) -> None:
 
 
 def _render_cycle_summary_body(channel: str, rows: list[str]) -> str:
-    """Render a cycle's events as a markdown table inside a minimal HTML email.
+    """Render a cycle's events as a readable list with Zoho deep links.
 
-    A preformatted block rather than an HTML <table> on purpose: these are
-    read on a phone, and a 76-row wave is unreadable as a wrapped HTML
-    table but legible as monospaced rows. `rows` carry user-controlled Zoho
-    Subject text, so everything interpolated here is html.escape'd.
+    `rows` carry user-controlled Zoho Subject text, so the event text is
+    html.escape'd BEFORE any link is appended — the link is built from the
+    captured numeric id only, never from the surrounding user text. A row
+    whose id does not parse renders as plain escaped text.
     """
     shown = rows[:CYCLE_SUMMARY_MAX_ROWS]
     overflow = len(rows) - len(shown)
 
-    md_lines = ["| # | Event |", "| --- | --- |"]
-    for idx, row in enumerate(shown, start=1):
-        md_lines.append(f"| {idx} | {row} |")
-    if overflow > 0:
-        md_lines.append(f"| … | …and {overflow} more |")
+    items: list[str] = []
+    for row in shown:
+        safe = escape(row)
+        match = _ZOHO_ID_RE.search(row)
+        if match:
+            url = zoho_task_url(match.group(1))
+            if url:
+                safe += (
+                    f' &nbsp;<a href="{escape(url)}" '
+                    f'style="color:#2b6cb0">Open in Zoho &rarr;</a>'
+                )
+        items.append(f"<li>{safe}</li>")
 
-    table = "\n".join(md_lines)
+    body = "\n".join(items)
+    if overflow > 0:
+        body += f"\n<li>…and {overflow} more</li>"
+
     return (
         f"<p><strong>Channel:</strong> <code>{escape(channel)}</code></p>"
         f"<p><strong>Events:</strong> {len(rows)}</p>"
-        f"<pre>{escape(table)}</pre>"
+        f"<ol>{body}</ol>"
     )
 
 

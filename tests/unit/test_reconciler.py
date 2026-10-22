@@ -1483,7 +1483,7 @@ async def test_orphan_sweep_emits_one_cycle_summary_for_many_deletes(complete_en
     assert channel == "orphan_sweep"
     assert len(events) == 5
     assert all(e.startswith("deleted Zoho") for e in events), events
-    assert "5 deletion(s)/error(s)" in subject
+    assert subject == "[zts] orphan_sweep: 5 deletions"
 
 
 @pytest.mark.asyncio
@@ -1983,7 +1983,7 @@ async def test_nirvana_poll_sweep_emits_one_summary_for_many_decisions(complete_
     # cycle of routine syncs emailed on every tick.
     assert len(events) == 1, f"only the trash delete should survive the filter, got {events!r}"
     assert events[0].startswith("deleted Zoho"), events
-    assert subject == "[zts] nirvana_poll_sweep: 1 deletion(s)/error(s)"
+    assert subject == "[zts] nirvana_poll_sweep: 1 deletion"
 
 
 @pytest.mark.asyncio
@@ -2078,8 +2078,8 @@ async def test_nirvana_poll_sweep_one_bad_task_does_not_abort_the_walk(complete_
 
     mock_summary.assert_awaited_once()
     events = mock_summary.call_args.args[1]
-    assert any(e.startswith("ERROR on Nirvana N-bad") for e in events), events
-    assert any("N-good" in e for e in events), events
+    assert any(e.startswith('ERROR on Nirvana "Boom" (N-bad)') for e in events), events
+    assert any("(N-good)" in e for e in events), events
 
 
 @pytest.mark.asyncio
@@ -2225,7 +2225,7 @@ async def test_nirvana_poll_sweep_routine_only_cycle_emails_nothing(complete_env
     mock_summary.assert_awaited_once()
     _, events, subject = mock_summary.call_args.args
     assert events == [], f"a routine-only cycle must email nothing, got {events!r}"
-    assert "0 deletion(s)/error(s)" in subject
+    assert subject == "[zts] nirvana_poll_sweep: no notable events"
 
     # CONTROL: the sweep really did produce routine work. Without this, the
     # assertions above would pass for a cycle that did nothing at all.

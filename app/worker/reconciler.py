@@ -10,7 +10,11 @@ from sqlalchemy import select
 from app.core.config import get_settings
 from app.core.hash import canonical_hash
 from app.core.logging import get_logger
-from app.core.notifications import notable_events, send_cycle_summary
+from app.core.notifications import (
+    notable_events,
+    send_cycle_summary,
+    summarise_events,
+)
 from app.db.models import SyncEvent, SyncState
 from app.nirvana.client import NirvanaAPIError, NirvanaNotFoundError, NirvanaRateLimitError
 from app.nirvana.normalise import nirvana_task_to_normalised
@@ -357,7 +361,11 @@ async def _process_nirvana_task(
                 zoho_task_id=state.zoho_task_id,
                 nirvana_id=nirvana_id,
             )
-            return f"deleted Zoho {state.zoho_task_id} <- Nirvana {nirvana_id} moved to trash"
+            return (
+                f"deleted Zoho {state.zoho_task_id} "
+                f"({zoho_subject or 'untitled'}) <- Nirvana {nirvana_id} "
+                f"moved to trash"
+            )
 
     # Quick path: hash matches WITHOUT priority neutralisation. Most cycles
     # this is the convergent case (Nirvana data unchanged AND Zoho priority is
@@ -468,11 +476,19 @@ async def _process_one(
     200-row walk — the sweep would then look clean while silently having
     done nothing."""
     nirvana_id = str(raw_task.get("id"))
+    # Nirvana carries the title as "name" (app/nirvana/normalise.py:39). It is
+    # here so an error email names the task instead of only a UUID.
+    title = (raw_task.get("name") or "").strip()
     try:
         event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=is_trashed)
     except Exception as exc:
-        log.error("nirvana_poll_sweep_task_failed", nirvana_id=nirvana_id, error=str(exc))
-        return [f"ERROR on Nirvana {nirvana_id}: {exc}"]
+        # str(exc) is empty for exceptions raised without args, which produced
+        # emails reading "ERROR on Nirvana <uuid>: " with nothing after the
+        # colon. Fall back to the class name so the line is never blank.
+        detail = str(exc).strip() or type(exc).__name__
+        log.error("nirvana_poll_sweep_task_failed", nirvana_id=nirvana_id, error=detail)
+        label = f'"{title}" ' if title else ""
+        return [f'ERROR on Nirvana {label}({nirvana_id}): {detail}']
     return [event] if event is not None else []
 
 
@@ -594,7 +610,7 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     await send_cycle_summary(
         "nirvana_poll_sweep",
         notable,
-        f"[zts] nirvana_poll_sweep: {len(notable)} deletion(s)/error(s)",
+        summarise_events("nirvana_poll_sweep", notable),
     )
 
     # `enqueued` keeps its original meaning (decision lines that resulted in
@@ -858,7 +874,7 @@ async def orphan_sweep(ctx: dict) -> None:
         await send_cycle_summary(
             "orphan_sweep",
             notable,
-            f"[zts] orphan_sweep: {len(notable)} deletion(s)/error(s)",
+            summarise_events("orphan_sweep", notable),
         )
 
     # ------------------------------------------------------------------
@@ -969,16 +985,20 @@ async def _handle_orphan(
             if events is not None:
                 events.append(
                     f"deleted Nirvana {state.external_task_id} "
+                    f"({task_name or 'untitled'}) "
                     f"<- Zoho {state.zoho_task_id} missing/reassigned"
                 )
         except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
             log.error(
                 "orphan_external_delete_failed",
                 external_task_id=state.external_task_id,
-                error=str(exc),
+                error=detail,
             )
             if events is not None:
-                events.append(f"FAILED to delete Nirvana {state.external_task_id}: {exc}")
+                events.append(
+                    f"FAILED to delete Nirvana {state.external_task_id}: {detail}"
+                )
 
     if todoist_missing:
         # Todoist task gone (EDGE-2) → delete Zoho counterpart
@@ -990,16 +1010,20 @@ async def _handle_orphan(
             if events is not None:
                 events.append(
                     f"deleted Zoho {state.zoho_task_id} "
+                    f"({task_name or 'untitled'}) "
                     f"<- Nirvana {state.external_task_id} missing"
                 )
         except Exception as exc:
+            detail = str(exc).strip() or type(exc).__name__
             log.error(
                 "orphan_zoho_delete_failed",
                 zoho_task_id=state.zoho_task_id,
-                error=str(exc),
+                error=detail,
             )
             if events is not None:
-                events.append(f"FAILED to delete Zoho {state.zoho_task_id}: {exc}")
+                events.append(
+                    f"FAILED to delete Zoho {state.zoho_task_id}: {detail}"
+                )
 
     # Delete sync_state row + log SyncEvent in a single transaction
     async with session_factory() as session:

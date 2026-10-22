@@ -226,3 +226,115 @@ def test_notable_events_mixed_list_preserves_order():
         "ERROR on Nirvana N5: boom",
         "FAILED to delete Zoho Z6: boom",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Notification quality (2026-10-22): readable titles, triageable subject,
+# Zoho deep links, and a never-blank error line.
+# ---------------------------------------------------------------------------
+
+
+def test_summarise_events_pluralises_and_counts_by_category(_clear_settings_cache):
+    from app.core.notifications import summarise_events
+    assert summarise_events("orphan_sweep", ["deleted Zoho 1 (a) <- Nirvana N"]) == (
+        "[zts] orphan_sweep: 1 deletion"
+    )
+    assert summarise_events(
+        "orphan_sweep",
+        ["deleted Zoho 1 (a) <- Nirvana N", "deleted Zoho 2 (b) <- Nirvana N"],
+    ) == "[zts] orphan_sweep: 2 deletions"
+    assert summarise_events(
+        "nirvana_poll_sweep",
+        ["deleted Zoho 1 (a) <- Nirvana N", "ERROR on Nirvana \"t\" (N): boom"],
+    ) == "[zts] nirvana_poll_sweep: 1 deletion, 1 error"
+    assert summarise_events("nirvana_poll_sweep", []) == (
+        "[zts] nirvana_poll_sweep: no notable events"
+    )
+
+
+def test_zoho_task_url_uses_org_id(complete_env, _clear_settings_cache, monkeypatch):
+    from app.core import notifications
+    monkeypatch.setattr(
+        notifications, "get_settings",
+        lambda: MagicMock(zoho_org_id="60012345678"),
+    )
+    assert notifications.zoho_task_url("741520000018448001") == (
+        "https://crm.zoho.eu/crm/60012345678/tab/Tasks/741520000018448001"
+    )
+
+
+def test_zoho_task_url_is_none_without_org_id(complete_env, _clear_settings_cache, monkeypatch):
+    from app.core import notifications
+    monkeypatch.setattr(
+        notifications, "get_settings",
+        lambda: MagicMock(zoho_org_id=""),
+    )
+    assert notifications.zoho_task_url("741520000018448001") is None
+
+
+@pytest.mark.asyncio
+async def test_cycle_summary_body_links_to_zoho_task(complete_env, _clear_settings_cache, monkeypatch):
+    from app.core import notifications
+    monkeypatch.setattr(
+        notifications, "get_settings",
+        lambda: MagicMock(zoho_org_id="60012345678"),
+    )
+    body = notifications._render_cycle_summary_body(
+        "orphan_sweep",
+        ["deleted Zoho 741520000018448001 (Review contract) <- Nirvana N1 missing"],
+    )
+    assert "https://crm.zoho.eu/crm/60012345678/tab/Tasks/741520000018448001" in body
+    assert "Open in Zoho" in body
+
+
+@pytest.mark.asyncio
+async def test_cycle_summary_body_omits_link_for_nirvana_only_line(complete_env, _clear_settings_cache):
+    from app.core import notifications
+    body = notifications._render_cycle_summary_body(
+        "nirvana_poll_sweep",
+        ['ERROR on Nirvana "<b>bold</b>" (01a1-22): boom'],
+    )
+    # No Zoho id in the line, so no deep link...
+    assert "Open in Zoho" not in body
+    # ...and the user-controlled title is escaped, not emitted raw.
+    assert "<b>bold</b>" not in body
+    assert "&lt;b&gt;bold&lt;/b&gt;" in body
+
+
+@pytest.mark.asyncio
+async def test_cycle_summary_body_escapes_user_text_still(complete_env, _clear_settings_cache, monkeypatch):
+    """The renderer moved from a <pre> block to an <ol> list; the XSS guard
+    must survive that change."""
+    from app.core import notifications
+    monkeypatch.setattr(
+        notifications, "get_settings",
+        lambda: MagicMock(zoho_org_id="60012345678"),
+    )
+    body = notifications._render_cycle_summary_body(
+        "orphan_sweep",
+        ['deleted Zoho 741520000018448001 (<script>alert(1)</script>) <- Nirvana N missing'],
+    )
+    assert "<script>" not in body
+    assert "&lt;script&gt;" in body
+
+
+@pytest.mark.asyncio
+async def test_empty_exception_message_never_reaches_email(complete_env, _clear_settings_cache):
+    """str(exc) is empty for exceptions raised without args. The line must
+    still name the task and something about the failure."""
+    from app.worker.reconciler import _process_one
+
+    ctx = {"session_factory": None}
+    with patch(
+        "app.worker.reconciler._process_nirvana_task",
+        new_callable=AsyncMock,
+        side_effect=ValueError(),
+    ):
+        events = await _process_one(
+            {"id": "N1", "name": "Some task", "due": None, "done": False},
+            ctx,
+            is_trashed=False,
+        )
+    assert len(events) == 1
+    assert events[0].startswith('ERROR on Nirvana "Some task" (N1):')
+    assert "ValueError" in events[0]
