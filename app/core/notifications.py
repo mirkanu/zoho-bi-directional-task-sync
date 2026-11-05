@@ -90,7 +90,7 @@ ERROR_EVENT_PREFIXES = ("ERROR on Nirvana ", "FAILED to delete ")
 # Zoho Subject text, which may contain colons, brackets and parentheses —
 # anything that made the type position ambiguous would break classification.
 _ERROR_TYPE_RE = re.compile(
-    r"^(?:ERROR on Nirvana |FAILED to delete \S+ )\[([^\]]+)\]"
+    r"^(?:ERROR on Nirvana |FAILED to delete \S+ \S+ )\[([^\]]+)\]"
 )
 
 # Transport-level failures (timeouts, connection resets) are transient: the

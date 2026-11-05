@@ -585,3 +585,27 @@ async def test_dedupe_safe_handles_a_missing_redis(complete_env, _clear_settings
     lines = ["deleted Nirvana N1 <- Zoho Z1 missing"]
     kept, suppressed = await dedupe_recurring_errors_safe(None, lines)
     assert kept == lines and suppressed == 0
+
+
+def test_error_type_is_read_from_a_failed_delete_line():
+    """A failed-delete line puts the id BEFORE the bracketed class, so the
+    parser has to skip both the provider and the id."""
+    from app.core.notifications import error_type
+
+    assert error_type("FAILED to delete Nirvana 01a1 [ValueError]: boom") == "ValueError"
+    assert error_type("FAILED to delete Zoho 741520000018665005 [TimeoutError]: boom") == (
+        "TimeoutError"
+    )
+
+
+def test_failed_delete_signature_keeps_the_id_but_drops_the_message():
+    """The same task failing the same way twice is one problem; the same task
+    failing differently is a new problem worth reporting."""
+    from app.core.notifications import error_signature
+
+    a = "FAILED to delete Nirvana 01a1 [ValueError]: boom"
+    b = "FAILED to delete Nirvana 01a1 [ValueError]: boom again"
+    c = "FAILED to delete Nirvana 01a1 [TimeoutError]: boom"
+
+    assert error_signature(a) == error_signature(b), "same id, same class → one group"
+    assert error_signature(a) != error_signature(c), "same id, different class → new group"
