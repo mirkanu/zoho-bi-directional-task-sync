@@ -748,6 +748,14 @@ async def orphan_sweep(ctx: dict) -> None:
         for state in rows:
             zoho_missing = False
             todoist_missing = False
+            # The Zoho task can be missing for two very different reasons, and
+            # they need opposite handling:
+            #   deleted    — the task is gone (404). Its Nirvana twin is a
+            #                leftover and should be removed with it.
+            #   reassigned — the task still exists but is now owned by someone
+            #                else. The user's Nirvana copy is NOT a leftover;
+            #                destroying it loses the user's own task.
+            zoho_reassigned = False
             external_task = None
             zoho_data: dict | None = None
     
@@ -779,7 +787,10 @@ async def orphan_sweep(ctx: dict) -> None:
                 if not isinstance(owner_raw, str):
                     owner_raw = str(owner_raw) if owner_raw is not None else ""
                 if owner_raw != settings.zoho_user_id:
-                    zoho_missing = True  # EDGE-1: reassignment treated as missing
+                    zoho_missing = True
+                    # EDGE-1: the task still exists but is owned by someone
+                    # else. It is NOT a deletion candidate — see zoho_reassigned.
+                    zoho_reassigned = True
                     log.warning(
                         "orphan_sweep_zoho_reassigned",
                         zoho_task_id=state.zoho_task_id,
@@ -892,6 +903,7 @@ async def orphan_sweep(ctx: dict) -> None:
             await _handle_orphan(
                 state, zoho_missing, todoist_missing, ctx,
                 todoist_task=external_task, zoho_data=zoho_data,
+                zoho_reassigned=zoho_reassigned,
                 events=events,
             )
     finally:
@@ -958,10 +970,17 @@ async def _handle_orphan(
     ctx: dict,
     todoist_task: Any = None,
     zoho_data: dict | None = None,
+    zoho_reassigned: bool = False,
     events: list[str] | None = None,
 ) -> None:
-    """Delete the live counterpart of a confirmed orphan pair, drop the
-    sync_state row, and log a SyncEvent. EDGE-1, EDGE-2, EDGE-6.
+    """Resolve a confirmed orphan pair: drop the sync_state row, log a
+    SyncEvent, and — only where a side is genuinely gone — delete the
+    counterpart. EDGE-1, EDGE-2, EDGE-6.
+
+    `zoho_reassigned` is the case where the Zoho task still exists but is
+    owned by someone else. It is NOT a deletion: the Nirvana twin is the
+    user's own task, and destroying it because a colleague picked up the
+    Zoho ticket is data loss, not cleanup. That path only drops the link.
 
     Per-row email is SUPPRESSED here (notify=False on both deletes): the
     2026-10-20 incident turned 76 rows into 76 individual Resend emails in
@@ -1011,8 +1030,37 @@ async def _handle_orphan(
 
     session_factory = ctx["session_factory"]
 
-    if zoho_missing:
-        # Zoho task gone or reassigned (EDGE-1) → delete external counterpart.
+    if zoho_missing and zoho_reassigned:
+        # ------------------------------------------------------------------
+        # REASSIGNED, NOT DELETED (EDGE-1, corrected 2026-11-05).
+        #
+        # The Zoho task still exists — it just belongs to a colleague now.
+        # The Nirvana twin is the user's own task and was NOT asked to go
+        # anywhere, so deleting it destroys live user data. All this path
+        # does is drop the link, so the pair stops being synced.
+        #
+        # This used to delete the Nirvana twin and email about it, once per
+        # occurrence. In the 30 days to 2026-11-05 that destroyed live
+        # Nirvana tasks and produced most of the operator's mail. The Zoho
+        # tasks involved still existed (verified against the live API).
+        #
+        # No email: unlinking is non-destructive, expected, and routine. It
+        # is recorded in the log and in sync_events for audit.
+        # ------------------------------------------------------------------
+        log.warning(
+            "orphan_unlinked_reassigned",
+            zoho_task_id=state.zoho_task_id,
+            external_task_id=state.external_task_id,
+            provider=state.provider,
+        )
+        if events is not None:
+            events.append(
+                f"unlinked Nirvana {state.external_task_id} "
+                f"<- Zoho {state.zoho_task_id} reassigned away (Nirvana task kept)"
+            )
+
+    elif zoho_missing:
+        # Zoho task genuinely gone (404) → delete external counterpart.
         # external_task is a NormalisedTask (task_provider.fetch() already
         # normalises) — use its .title, not a raw SDK object's .content.
         # Must use the client matching THIS row's own provider, not whichever
@@ -1025,7 +1073,7 @@ async def _handle_orphan(
                 events.append(
                     f"deleted Nirvana {state.external_task_id} "
                     f"({task_name or 'untitled'}) "
-                    f"<- Zoho {state.zoho_task_id} missing/reassigned"
+                    f"<- Zoho {state.zoho_task_id} missing"
                 )
         except Exception as exc:
             detail = str(exc).strip() or type(exc).__name__
@@ -1036,11 +1084,14 @@ async def _handle_orphan(
             )
             if events is not None:
                 events.append(
-                    f"FAILED to delete Nirvana {state.external_task_id}: {detail}"
+                    f"FAILED to delete Nirvana {state.external_task_id} "
+                    f"[{type(exc).__name__}]: {detail}"
                 )
 
-    if todoist_missing:
-        # Todoist task gone (EDGE-2) → delete Zoho counterpart
+    if todoist_missing and not zoho_reassigned:
+        # Todoist task gone (EDGE-2) → delete Zoho counterpart.
+        # Skipped when the Zoho task was reassigned away: it belongs to a
+        # colleague now and is not ours to delete.
         # zoho_data is the live record fetched earlier in the sweep (Subject = task name)
         task_name = (zoho_data or {}).get("Subject")
         try:
@@ -1073,13 +1124,18 @@ async def _handle_orphan(
                 await session.delete(row)
             session.add(SyncEvent(
                 zoho_task_id=state.zoho_task_id,
-                action="orphan",
+                action="orphan_unlinked" if zoho_reassigned else "orphan",
                 source="reconciler",
                 detail={
                     "external_task_id": state.external_task_id,
                     "zoho_missing": zoho_missing,
+                    "zoho_reassigned": zoho_reassigned,
                     "todoist_missing": todoist_missing,
                 },
             ))
 
-    log.info("orphan_resolved", zoho_task_id=state.zoho_task_id)
+    log.info(
+        "orphan_resolved",
+        zoho_task_id=state.zoho_task_id,
+        zoho_reassigned=zoho_reassigned,
+    )

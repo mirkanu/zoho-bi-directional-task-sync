@@ -2279,3 +2279,116 @@ async def test_orphan_sweep_first_cycle_only_cycle_emails_nothing(complete_env, 
     mock_cycle_summary = _recon.send_cycle_summary
     mock_cycle_summary.assert_awaited_once()
     assert mock_cycle_summary.call_args.args[1] == []
+
+
+# ---------------------------------------------------------------------------
+# Reassignment must UNLINK, not DELETE (2026-11-05).
+#
+# A Zoho task that is reassigned to a colleague still EXISTS. The user's
+# Nirvana twin is their own task and was never asked to go anywhere, so
+# deleting it destroys live data. Verified against the live API: 3 of the 4
+# orphan deletions in the 30 days to 2026-11-05 were Zoho tasks that still
+# existed, owned by someone else.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_orphan_reassignment_unlinks_and_keeps_the_nirvana_task(
+    complete_env, monkeypatch
+):
+    """The Zoho task exists but belongs to someone else → drop the link,
+    DELETE NOTHING."""
+    from app.worker.reconciler import orphan_sweep
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z1", "Owner": {"id": "other-user"}}]}
+    )
+    mock_delete_todoist, mock_delete_zoho, mock_summary, _ = _common_orphan_patches(
+        monkeypatch
+    )
+    await orphan_sweep(ctx)
+
+    # The user's Nirvana task must survive.
+    mock_delete_todoist.assert_not_called()
+    ctx["todoist_client"].delete.assert_not_called()
+    # The colleague's Zoho task must not be touched either.
+    mock_delete_zoho.assert_not_called()
+    # The link is dropped so the pair stops being synced.
+    sess.delete.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_orphan_reassignment_sends_no_email(complete_env, monkeypatch):
+    """Unlinking is routine and non-destructive — it must not add to the
+    operator's mail, which is the whole point of the fix."""
+    from app.worker.reconciler import orphan_sweep
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z1", "Owner": {"id": "other-user"}}]}
+    )
+    _, _, mock_summary, _ = _common_orphan_patches(monkeypatch)
+    await orphan_sweep(ctx)
+
+    assert mock_summary.await_count == 1
+    lines = mock_summary.call_args.args[1]
+    assert lines == [], f"a reassignment must not reach email, got {lines}"
+
+
+@pytest.mark.asyncio
+async def test_orphan_reassignment_does_not_delete_a_zoho_task_the_user_lost(
+    complete_env, monkeypatch
+):
+    """Both sides gone AND the Zoho task reassigned: the Zoho task belongs to
+    a colleague now and is not ours to delete."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={"data": [{"id": "Z1", "Owner": {"id": "other-user"}}]}
+    )
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+    await orphan_sweep(ctx)
+
+    mock_delete_zoho.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_orphan_genuinely_deleted_zoho_task_still_deletes_the_nirvana_twin(
+    complete_env, monkeypatch
+):
+    """REGRESSION GUARD for the reassignment fix: a task that is really GONE
+    (404) must still have its Nirvana twin deleted. This is the behaviour the
+    live E2E direction 7 asserts."""
+    from app.worker.reconciler import orphan_sweep
+    from app.zoho.client import ZohoNotFoundError
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoNotFoundError("404"))
+    ctx["todoist_client"].fetch = AsyncMock(return_value=_healthy_todoist_task())
+    mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+    await orphan_sweep(ctx)
+
+    # The twin MUST be deleted — a truly-gone Zoho task leaves a leftover.
+    assert (
+        ctx["todoist_client"].delete.await_count >= 1
+    ), "a genuinely deleted Zoho task must still delete its Nirvana twin"
