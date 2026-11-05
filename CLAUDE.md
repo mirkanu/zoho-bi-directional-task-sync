@@ -79,7 +79,7 @@ docker exec zoho-sync-worker printenv ZTS_DISABLE_ORPHAN_SWEEP   # expect: true
 
 A changed `.env.production` requires `--force-recreate`; a plain `up -d` will not pick it up.
 
-**Remaining safeguards, all live:** two-cycle confirmation (three for rows whose `provider` differs from the active one), the first-cycle threshold alert (`ZTS_ORPHAN_FIRST_CYCLE_ALERT_THRESHOLD`, default 5), and the Redis ordering guard `zts:processed:{provider}:{external_task_id}` (30-min TTL, fails open) that stops `orphan_sweep` and `nirvana_poll_sweep` from both acting on a row in the same cycle.
+**Remaining safeguards, all live:** two-cycle confirmation (three for rows whose `provider` differs from the active one), the first-cycle threshold alert (`ZTS_ORPHAN_FIRST_CYCLE_ALERT_THRESHOLD`, default 5), the Redis ordering guard `zts:processed:{provider}:{external_task_id}` (30-min TTL, fails open) that stops `orphan_sweep` and `nirvana_poll_sweep` from both acting on a row in the same cycle, and the reassignment unlink rule (see below) that stops a colleague claiming a task from destroying your Nirvana copy.
 
 **Setting any of these to an EMPTY value crashes the worker** — all three are typed `bool` in `app/core/config.py`, and `Settings()` is instantiated at import time. Use `false`, never `""`.
 
@@ -92,6 +92,28 @@ NOTABLE_EVENT_PREFIXES = ("deleted ", "ERROR on Nirvana ", "FAILED to delete ")
 ```
 
 Only deletions, per-task errors, and failed deletes reach email. Routine `updated` / `completed` lines and first-cycle candidates are **log-only** — the structured log still reports the FULL event count, so nothing is lost, it just stops emailing. `send_cycle_summary` itself stays dumb (empty/mute guards only); `notable_events` is pure and side-effect free, so the policy has exactly one home.
+
+### Error tiers and dedup (2026-11-05)
+
+Error lines carry the exception class in a bracketed slot at a **fixed position** right after the prefix — `ERROR on Nirvana [ConnectTimeout] "Title" (id)`. The rest of the line carries user-controlled Zoho Subject text, which may contain colons, brackets and parentheses, so the class has to be readable independently of it.
+
+| Tier | Rule | Reaches email |
+|------|------|---------------|
+| **Transient** | class is an `httpx.TransportError` (`TRANSIENT_ERROR_TYPES`, derived from httpx at import so it cannot drift) | only when ≥ `TRANSIENT_ERROR_EMAIL_THRESHOLD` (3) land in one cycle, as ONE aggregate line |
+| **Real error** | any other exception class | first occurrence; repeats suppressed for a rolling 24h window |
+| **Deletion** | `deleted …` / `FAILED to delete …` | always — never suppressed |
+
+- A single timeout is a blip: the task is skipped and retried 15 minutes later, nothing is lost. Log-only. In the 30 days to 2026-11-05, 16 of 18 error emails were exactly this.
+- Dedup groups by **exception class**, not by whole line: a timeout hitting twelve tasks is one problem, and the suppressed count carries the volume. The window is **refreshed** on each hit, so an ongoing failure reports once per 24h rather than never again.
+- Deletions are never suppressed — hiding one would hide real data loss.
+
+## Reassigned Zoho tasks are UNLINKED, not deleted (2026-11-05)
+
+A Zoho task reassigned to a colleague still exists. The user's Nirvana twin is their own task and was never asked to go anywhere, so `orphan_sweep` **drops the link** (`sync_state` row deleted, Nirvana task kept, logged as `orphan_unlinked_reassigned`, `sync_events.action='orphan_unlinked'`) rather than deleting it.
+
+It used to delete it. Verified against the live API on 2026-11-05: of four orphan deletions in the preceding 30 days, **three were Zoho tasks that still exist** (owned by other people), and one Nirvana task was destroyed twice a fortnight apart because the Zoho task keeps coming back reassigned. Each occurrence also produced one of the operator's emails.
+
+A task that is genuinely **gone** (404) still deletes its Nirvana twin — that is E2E direction 7 and is unchanged. The two-cycle confirmation applies to both cases. Do not merge "not mine" back into "missing": they need opposite handling.
 
 ## Key Facts
 

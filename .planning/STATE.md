@@ -73,6 +73,18 @@ Residue after the run: 0 rows in live Nirvana tagged `E2E-NV`; all 4 E2E-created
 
 `send_cycle_summary` is Resend-only (the Telegram half was dropped per the 2026-10-21 user decision — the worker container has no route to the host dashboard). Severity filtering lives in `notable_events()`; `send_cycle_summary` stays dumb and the structured log still reports the full event count.
 
+### Notification noise and the reassignment delete bug — fixed 2026-11-05
+
+The operator reported an email "almost every day". Measured over the 30 days to 2026-11-05: **20 emails, 16 of them from one cause**. Two independent bugs, both now fixed.
+
+**1. Transient transport failures were emailing.** 18 per-task errors, 16 of them `httpx.ConnectTimeout`/`ConnectError` on tasks that were simply skipped and retried 15 minutes later — nothing lost, nothing to do. Transient failures are now classified via `TRANSIENT_ERROR_TYPES` (derived from `httpx.TransportError` at import, so it cannot drift) and are log-only below `TRANSIENT_ERROR_EMAIL_THRESHOLD` (3); at or above it they collapse into ONE aggregate line, because "Nirvana was unreachable" is an outage signal while "task 37 timed out" is not.
+
+**2. Reassigned Zoho tasks were DELETING their Nirvana twin.** `orphan_sweep` treated "the Zoho side is not mine" and "the Zoho side is gone" as one boolean (`reconciler.py:760`). Verified against the live API: of four orphan deletions in the preceding 30 days, **three were Zoho tasks that still exist** (owned by Brian Murphy and Michael Goggin), and one Nirvana task was destroyed **twice, a fortnight apart**, because the Zoho task keeps coming back reassigned and the sweep kept destroying its twin. Each occurrence also produced one of the operator's emails. The two cases are now separate: a task genuinely gone (404) still deletes its twin (E2E direction 7, unchanged); a **reassigned** task only drops the link — `sync_state` row deleted, Nirvana task kept, logged as `orphan_unlinked_reassigned`, `sync_events.action='orphan_unlinked'`, and deliberately **not** emailed. The two-cycle confirmation applies to both.
+
+**3. Recurring errors are deduped by exception class**, with a rolling 24h window refreshed on each hit, so an ongoing failure reports once a day rather than once per 15-minute cycle — and not "once, ever". Deletions are never suppressed. The exception class is carried in a bracketed slot at a fixed position right after the prefix, because the rest of the line carries user-controlled Zoho Subject text that may contain colons and brackets.
+
+**Verification:** 465 unit tests pass (2 known pre-existing env-pollution failures). Live E2E exits 0 with `=== ALL 7 DIRECTION TESTS PASSED ===` against the rebuilt image — direction 7 still asserts the genuine-deletion branch. Deployed to `zoho-sync-worker`; all three switches unchanged (`false`). An owner scan of all 84 linked `sync_state` rows found **0 reassigned**, so nothing will be unlinked spuriously. Live in-container probe confirms: transient blip → silent, transient burst → one aggregate line, real error → first only, deletion → never suppressed.
+
 ### Quick Tasks Completed
 
 | # | Description | Date | Commit | Directory |
