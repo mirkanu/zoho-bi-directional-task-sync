@@ -57,18 +57,21 @@ CYCLE_SUMMARY_MAX_ROWS = 25
 #
 # Copy these strings VERBATIM from app/worker/reconciler.py — a typo here
 # silently drops a deletion from the operator's inbox:
-#   :345  deleted Zoho ... moved to trash        (direction 6 trash walk)
-#   :956  deleted Nirvana ... missing/reassigned (orphan_sweep)
-#   :978  deleted Zoho ... missing               (orphan_sweep)
-#   :460  ERROR on Nirvana ...: <exc>            (per-task poll failure)
-#   :966  FAILED to delete Nirvana ...: <exc>    (delete attempt raised)
-#   :987  FAILED to delete Zoho ...: <exc>       (delete attempt raised)
+#   :508  ERROR on Nirvana [<Type>] "Title" (id)   (per-task poll failure)
+#   :369  deleted Zoho ... moved to trash        (direction 6 trash walk)
+#   :1074 deleted Nirvana ... missing           (orphan_sweep, Zoho gone)
+#   :1102 deleted Zoho ... missing               (orphan_sweep, Nirvana gone)
+#   :1087 FAILED to delete Nirvana ... [<Type>]  (delete attempt raised)
+#   :1115 FAILED to delete Zoho ... [<Type>]     (delete attempt raised)
 #
 # Log-only tiers, deliberately excluded:
 #   updated Zoho / completed Zoho  — routine sync
 #   first-cycle candidate Zoho     — pre-alert; the two-cycle guarantee means
 #                                      it either becomes a deletion (emailed)
 #                                      or resets. Silence loses nothing.
+#   unlinked Nirvana ... reassigned away — a reassignment drops the LINK and
+#                                      keeps the user's task; nothing was lost,
+#                                      so there is nothing to report.
 #   sync_task action='failed' rows — out of scope; already in sync_events.
 NOTABLE_EVENT_PREFIXES = (
     "deleted ",
