@@ -2078,7 +2078,7 @@ async def test_nirvana_poll_sweep_one_bad_task_does_not_abort_the_walk(complete_
 
     mock_summary.assert_awaited_once()
     events = mock_summary.call_args.args[1]
-    assert any(e.startswith('ERROR on Nirvana "Boom" (N-bad)') for e in events), events
+    assert any(e.startswith('ERROR on Nirvana [RuntimeError] "Boom" (N-bad)') for e in events), events
     assert any("(N-good)" in e for e in events), events
 
 

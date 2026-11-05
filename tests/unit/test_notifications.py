@@ -336,5 +336,218 @@ async def test_empty_exception_message_never_reaches_email(complete_env, _clear_
             is_trashed=False,
         )
     assert len(events) == 1
-    assert events[0].startswith('ERROR on Nirvana "Some task" (N1):')
+    assert events[0].startswith('ERROR on Nirvana [ValueError] "Some task" (N1)')
     assert "ValueError" in events[0]
+
+
+# ---------------------------------------------------------------------------
+# Recurring-error dedup (2026-10-22): one broken task must not email every
+# 15 minutes forever.
+# ---------------------------------------------------------------------------
+
+
+class _FakeRedis:
+    """Minimal stand-in for the NX/EX semantics of redis.set."""
+
+    def __init__(self):
+        self.store: dict[str, int] = {}
+        self.calls: list[tuple[str, bool, int]] = []
+        self.expired: list[str] = []
+
+    async def set(self, key, value, nx=False, ex=None):
+        self.calls.append((key, nx, ex))
+        if nx and key in self.store:
+            return None
+        self.store[key] = ex or 0
+        return True
+
+    async def expire(self, key, ttl):
+        self.expired.append(key)
+        return True
+
+
+@pytest.mark.asyncio
+async def test_dedupe_reports_a_new_error_once(complete_env, _clear_settings_cache):
+    from app.core.notifications import dedupe_recurring_errors
+    redis = _FakeRedis()
+    line = 'ERROR on Nirvana [ValueError] "Broken" (N1)'
+
+    first, suppressed = await dedupe_recurring_errors(redis, [line])
+    assert first == [line] and suppressed == 0
+
+    # Same failure next cycle: held back.
+    second, suppressed = await dedupe_recurring_errors(redis, [line])
+    assert second == [] and suppressed == 1
+
+
+@pytest.mark.asyncio
+async def test_dedupe_refreshes_the_window_so_a_recurring_error_resurfaces(
+    complete_env, _clear_settings_cache
+):
+    """The cadence is 'once per 24h', not 'once, ever': a failure that keeps
+    happening must resurface, just not every 15 minutes."""
+    from app.core.notifications import dedupe_recurring_errors
+    redis = _FakeRedis()
+    line = 'ERROR on Nirvana [ValueError] "Broken" (N1)'
+
+    await dedupe_recurring_errors(redis, [line])
+    await dedupe_recurring_errors(redis, [line])
+    assert redis.expired, "a repeat hit must refresh the suppression window"
+    assert redis.expired[0] == redis.calls[0][0]
+
+
+@pytest.mark.asyncio
+async def test_dedupe_lets_a_changed_error_through(complete_env, _clear_settings_cache):
+    """A task that starts failing with a DIFFERENT exception class must be
+    reported, not swallowed as a repeat of its old bug."""
+    from app.core.notifications import dedupe_recurring_errors
+    redis = _FakeRedis()
+    old = 'ERROR on Nirvana [ValueError] "Task" (N1)'
+    new = 'ERROR on Nirvana [TypeError] "Task" (N1)'
+
+    await dedupe_recurring_errors(redis, [old])
+    kept, suppressed = await dedupe_recurring_errors(redis, [new])
+    assert kept == [new] and suppressed == 0
+
+
+@pytest.mark.asyncio
+async def test_dedupe_groups_the_same_class_across_different_tasks(complete_env, _clear_settings_cache):
+    """The grouping key is the exception CLASS, not the whole line: a timeout
+    that hits twelve different tasks is one problem, not twelve."""
+    from app.core.notifications import dedupe_recurring_errors
+    redis = _FakeRedis()
+    lines = [
+        f'ERROR on Nirvana [ConnectTimeout] "Task {i}" (N{i})'
+        for i in range(12)
+    ]
+
+    kept, suppressed = await dedupe_recurring_errors(redis, lines)
+    assert len(kept) == 1, "twelve timeouts must collapse into one notification"
+    assert suppressed == 11
+
+
+@pytest.mark.asyncio
+async def test_dedupe_never_suppresses_deletions(complete_env, _clear_settings_cache):
+    """A deletion is a one-shot event; suppressing it would hide real data loss."""
+    from app.core.notifications import dedupe_recurring_errors
+    redis = _FakeRedis()
+    deletion = "deleted Zoho 741520000018448001 (Acme) <- Nirvana N1 missing"
+
+    first, _ = await dedupe_recurring_errors(redis, [deletion])
+    second, suppressed = await dedupe_recurring_errors(redis, [deletion])
+    assert first == [deletion]
+    assert second == [deletion], "a deletion must be emailed even if the line repeats"
+    assert suppressed == 0
+
+
+@pytest.mark.asyncio
+async def test_dedupe_sets_a_ttl_so_stale_failures_resurface(complete_env, _clear_settings_cache):
+    """A permanently-broken task resurfaces once per day rather than being
+    suppressed forever — silence would be worse than repetition."""
+    from app.core import notifications
+    redis = _FakeRedis()
+    await notifications.dedupe_recurring_errors(redis, ["ERROR on Nirvana N1: boom"])
+    key, nx, ex = redis.calls[0]
+    assert key.startswith(notifications.ERR_DEDUP_KEY_PREFIX)
+    assert nx is True
+    assert ex == notifications.ERR_DEDUP_TTL_SECONDS == 86400
+
+
+def test_recurring_note_pluralises(complete_env, _clear_settings_cache):
+    from app.core.notifications import recurring_note
+    assert recurring_note(0) == ""
+    assert "1 already-known error " in recurring_note(1)
+    assert "2 already-known errors " in recurring_note(2)
+
+
+# ---------------------------------------------------------------------------
+# Transient-vs-durable severity (2026-11-05).
+#
+# In the 30 days to 2026-11-05, 16 of the 18 error emails were httpx
+# transport failures (ConnectTimeout/ConnectError) on tasks that were simply
+# skipped and retried 15 minutes later. Those are noise: nothing was lost and
+# there is nothing for the operator to do.
+# ---------------------------------------------------------------------------
+
+
+def test_transient_types_are_derived_from_httpx_not_hand_listed():
+    """The set must track httpx's own taxonomy, so it cannot drift when the
+    library is upgraded."""
+    import httpx
+    from app.core.notifications import TRANSIENT_ERROR_TYPES
+
+    assert "ConnectTimeout" in TRANSIENT_ERROR_TYPES
+    assert "ConnectError" in TRANSIENT_ERROR_TYPES
+    assert "ReadTimeout" in TRANSIENT_ERROR_TYPES
+    # An application-level error is NOT transient.
+    assert "ValueError" not in TRANSIENT_ERROR_TYPES
+    # Every member must genuinely be a transport error.
+    for name in TRANSIENT_ERROR_TYPES:
+        assert issubclass(getattr(httpx, name), httpx.TransportError), name
+
+
+def test_is_transient_error_reads_the_bracketed_class():
+    from app.core.notifications import is_transient_error
+
+    assert is_transient_error('ERROR on Nirvana [ConnectTimeout] "T" (N1)')
+    assert not is_transient_error('ERROR on Nirvana [ValueError] "T" (N1)')
+
+
+def test_error_type_survives_a_title_full_of_punctuation():
+    """The class sits in a fixed slot, so a Zoho Subject containing colons,
+    brackets or parentheses cannot be mistaken for it."""
+    from app.core.notifications import error_type
+
+    line = 'ERROR on Nirvana [ConnectTimeout] "Ticket (urgent): R&D [Q3] — wait" (N1)'
+    assert error_type(line) == "ConnectTimeout"
+
+
+def test_transient_summary_is_empty_below_the_threshold():
+    """One blip must not email — it is retried automatically."""
+    from app.core.notifications import transient_summary
+
+    lines = [
+        'ERROR on Nirvana [ConnectTimeout] "A" (N1)',
+        'ERROR on Nirvana [ConnectTimeout] "B" (N2)',
+    ]
+    assert transient_summary(lines) == []
+
+
+def test_transient_summary_collapses_an_outage_into_one_line():
+    """Many unreachable tasks = one line and one email, not one per task."""
+    from app.core.notifications import (
+        TRANSIENT_ERROR_EMAIL_THRESHOLD,
+        transient_summary,
+    )
+
+    lines = [
+        'ERROR on Nirvana [ConnectTimeout] "A" (N1)',
+        'ERROR on Nirvana [ConnectTimeout] "B" (N2)',
+        'ERROR on Nirvana [ConnectTimeout] "C" (N3)',
+        'ERROR on Nirvana [ConnectError] "D" (N4)',
+    ]
+    summary = transient_summary(lines)
+    assert len(summary) == 1
+    assert "4 task(s) unreachable" in summary[0]
+    assert "3x ConnectTimeout" in summary[0]
+    assert "1x ConnectError" in summary[0]
+    assert len(lines) >= TRANSIENT_ERROR_EMAIL_THRESHOLD
+
+
+def test_error_signature_separates_two_failed_deletes():
+    """Two different tasks failing to delete are two different problems."""
+    from app.core.notifications import error_signature
+
+    a = "FAILED to delete Nirvana N1 [ValueError]: boom"
+    b = "FAILED to delete Nirvana N2 [ValueError]: boom"
+    assert error_signature(a) != error_signature(b)
+
+
+def test_error_signature_falls_back_to_the_whole_line_when_unparseable():
+    """An unparseable line must not collapse every other unparseable line
+    into one bucket — that would hide distinct failures."""
+    from app.core.notifications import error_signature
+
+    assert error_signature("ERROR on Nirvana weird A") != error_signature(
+        "ERROR on Nirvana weird B"
+    )

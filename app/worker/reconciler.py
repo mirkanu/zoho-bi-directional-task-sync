@@ -11,9 +11,13 @@ from app.core.config import get_settings
 from app.core.hash import canonical_hash
 from app.core.logging import get_logger
 from app.core.notifications import (
+    dedupe_recurring_errors,
+    is_transient_error,
     notable_events,
+    recurring_note,
     send_cycle_summary,
     summarise_events,
+    transient_summary,
 )
 from app.db.models import SyncEvent, SyncState
 from app.nirvana.client import NirvanaAPIError, NirvanaNotFoundError, NirvanaRateLimitError
@@ -482,13 +486,26 @@ async def _process_one(
     try:
         event = await _process_nirvana_task(raw_task, ctx=ctx, is_trashed=is_trashed)
     except Exception as exc:
-        # str(exc) is empty for exceptions raised without args, which produced
-        # emails reading "ERROR on Nirvana <uuid>: " with nothing after the
-        # colon. Fall back to the class name so the line is never blank.
-        detail = str(exc).strip() or type(exc).__name__
-        log.error("nirvana_poll_sweep_task_failed", nirvana_id=nirvana_id, error=detail)
+        # The exception CLASS goes in a bracketed slot at a fixed position
+        # right after the prefix. The rest of the line carries user-controlled
+        # Zoho Subject text, which may contain colons, brackets and
+        # parentheses — so the class has to be recoverable without parsing
+        # the rest, and the notification layer classifies on it (transient
+        # transport failure vs. a real error; dedup grouping key).
+        etype = type(exc).__name__
+        msg = str(exc).strip()
+        if msg == etype:
+            # httpx exceptions stringify to their own class name; repeating it
+            # in the message slot adds nothing.
+            msg = ""
+        detail = f": {msg}" if msg else ""
+        log.error(
+            "nirvana_poll_sweep_task_failed",
+            nirvana_id=nirvana_id,
+            error=f"{etype}: {msg}" if msg else etype,
+        )
         label = f'"{title}" ' if title else ""
-        return [f'ERROR on Nirvana {label}({nirvana_id}): {detail}']
+        return [f'ERROR on Nirvana [{etype}] {label}({nirvana_id}){detail}']
     return [event] if event is not None else []
 
 
@@ -607,10 +624,24 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     # subset. Filtering HERE rather than inside send_cycle_summary keeps the
     # `enqueued`/`events` structured log below computed from the full list.
     notable = notable_events(events)
+    # Transient transport failures (timeouts, connection resets) are noise:
+    # the task is skipped this cycle and retried 15 minutes later with no
+    # data loss. They are aggregated, and only reach email when enough of
+    # them land in one cycle to mean Nirvana was actually unreachable.
+    # Everything else is a real error and is deduped by signature, so a
+    # recurring failure reports once per 24h instead of once per cycle.
+    transient = [e for e in notable if is_transient_error(e)]
+    durable = [e for e in notable if not is_transient_error(e)]
+    to_email, suppressed = await dedupe_recurring_errors(ctx["redis"], durable)
+    to_email = [*to_email, *transient_summary(transient)]
+    if suppressed and to_email:
+        to_email = [*to_email, recurring_note(suppressed)]
+    if suppressed:
+        log.info("nirvana_poll_sweep_errors_suppressed", count=suppressed)
     await send_cycle_summary(
         "nirvana_poll_sweep",
-        notable,
-        summarise_events("nirvana_poll_sweep", notable),
+        to_email,
+        summarise_events("nirvana_poll_sweep", to_email),
     )
 
     # `enqueued` keeps its original meaning (decision lines that resulted in
@@ -871,10 +902,18 @@ async def orphan_sweep(ctx: dict) -> None:
         # As in the poll sweep, only deletions / errors / failed deletes
         # are notable; a cycle of first-cycle candidates stays silent.
         notable = notable_events(events)
+        # Deletions always reach email — suppressing one would hide real data
+        # loss. Recurring failures are deduped by signature so a task that
+        # fails to delete every cycle reports once per 24h, not 96 times.
+        to_email, suppressed = await dedupe_recurring_errors(ctx["redis"], notable)
+        if suppressed and to_email:
+            to_email = [*to_email, recurring_note(suppressed)]
+        if suppressed:
+            log.info("orphan_sweep_errors_suppressed", count=suppressed)
         await send_cycle_summary(
             "orphan_sweep",
-            notable,
-            summarise_events("orphan_sweep", notable),
+            to_email,
+            summarise_events("orphan_sweep", to_email),
         )
 
     # ------------------------------------------------------------------
@@ -1022,7 +1061,8 @@ async def _handle_orphan(
             )
             if events is not None:
                 events.append(
-                    f"FAILED to delete Zoho {state.zoho_task_id}: {detail}"
+                    f"FAILED to delete Zoho {state.zoho_task_id} "
+                    f"[{type(exc).__name__}]: {detail}"
                 )
 
     # Delete sync_state row + log SyncEvent in a single transaction

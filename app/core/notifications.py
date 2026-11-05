@@ -26,10 +26,13 @@ Telegram delivery from `send_cycle_summary` was explicitly dropped on
 """
 from __future__ import annotations
 
+from collections import Counter
 from html import escape
 
+import hashlib
 import re
 
+import httpx
 import resend
 
 from app.core.config import get_settings
@@ -72,6 +75,154 @@ NOTABLE_EVENT_PREFIXES = (
     "ERROR on Nirvana ",
     "FAILED to delete ",
 )
+
+# Error lines are the only notable tier that can recur on their own: a task
+# that fails in the poll walk fails again on the next cycle 15 minutes later,
+# forever. Without suppression that is ~96 emails/day for one broken task.
+ERROR_EVENT_PREFIXES = ("ERROR on Nirvana ", "FAILED to delete ")
+
+# The exception class is carried in a bracketed slot at a FIXED position right
+# after the known prefix, so it can be recovered without parsing the rest of
+# the line. That matters because the rest of the line carries user-controlled
+# Zoho Subject text, which may contain colons, brackets and parentheses —
+# anything that made the type position ambiguous would break classification.
+_ERROR_TYPE_RE = re.compile(
+    r"^(?:ERROR on Nirvana |FAILED to delete \S+ )\[([^\]]+)\]"
+)
+
+# Transport-level failures (timeouts, connection resets) are transient: the
+# poll skips that task and retries it on the next cycle, with no data loss and
+# nothing for the operator to do. They were 16 of the 18 error emails in the
+# 30 days to 2026-11-05 — pure noise.
+#
+# Derived from httpx itself rather than hand-listed, so it cannot drift from
+# the library's taxonomy as httpx is upgraded.
+TRANSIENT_ERROR_TYPES = frozenset(
+    name
+    for name in dir(httpx)
+    if isinstance(getattr(httpx, name), type)
+    and issubclass(getattr(httpx, name), httpx.TransportError)
+)
+
+# One transient failure is a blip and stays log-only. Several in the SAME cycle
+# means Nirvana was unreachable, which IS worth an email — as a single
+# aggregate line, never one line per task.
+TRANSIENT_ERROR_EMAIL_THRESHOLD = 3
+
+ERR_DEDUP_KEY_PREFIX = "zts:errdedup:"
+# Suppression window for a recurring error, and the rolling cadence at which
+# an ongoing failure resurfaces. The window is REFRESHED on each repeat hit,
+# so a failure that keeps happening reports once per 24 hours rather than
+# once per 15-minute cycle — and rather than never again.
+ERR_DEDUP_TTL_SECONDS = 86400
+
+
+def error_type(line: str) -> str | None:
+    """The exception class named in an error line, or None if it has none."""
+    match = _ERROR_TYPE_RE.match(line)
+    return match.group(1) if match else None
+
+
+def is_transient_error(line: str) -> bool:
+    """True when the line reports a transport-level failure."""
+    return error_type(line) in TRANSIENT_ERROR_TYPES
+
+
+def error_signature(line: str) -> str:
+    """The grouping key for deduplication.
+
+    For a per-task error this is the exception CLASS, not the whole line:
+    a timeout that hits twelve different tasks is one problem, not twelve, and
+    keying on the class collapses them into a single notification. The
+    suppressed COUNT carries the volume that the grouping throws away.
+
+    For a failed delete it is the provider+id+class, because two different
+    tasks failing to delete are two different problems.
+    """
+    etype = error_type(line)
+    if etype is None:
+        # No parseable class in the line. Fall back to the whole line so
+        # distinct failures stay distinct instead of all collapsing into a
+        # single bucket that would hide them.
+        return line
+    if line.startswith("FAILED to delete "):
+        head, _, _msg = line.partition(": ")
+        return f"{head}|{etype}"
+    return etype
+
+
+async def dedupe_recurring_errors(
+    redis: "redis.asyncio.Redis",  # noqa: F821 - type only, not imported at runtime
+    lines: list[str],
+    ttl_seconds: int = ERR_DEDUP_TTL_SECONDS,
+) -> tuple[list[str], int]:
+    """Split `lines` into (report-now, suppressed-count).
+
+    Error lines whose signature you have already been emailed about are held
+    back; deletions and every other line pass through untouched — suppressing
+    a deletion would hide real data loss.
+
+    Uses SET NX EX so two cycles racing the same signature cannot both report
+    it. On a repeat hit the window is refreshed, which makes the cadence
+    "once per 24 hours" rather than "once, ever".
+    """
+    keep: list[str] = []
+    suppressed = 0
+    for line in lines:
+        if not line.startswith(ERROR_EVENT_PREFIXES):
+            keep.append(line)
+            continue
+        digest = hashlib.sha256(
+            error_signature(line).encode("utf-8")
+        ).hexdigest()[:16]
+        key = f"{ERR_DEDUP_KEY_PREFIX}{digest}"
+        # Returns True when the key did NOT exist — i.e. this is a new error.
+        is_new = await redis.set(key, "1", nx=True, ex=ttl_seconds)
+        if is_new:
+            keep.append(line)
+        else:
+            suppressed += 1
+            # Rolling window: an ongoing failure resurfaces once the window
+            # has been silent for a full TTL.
+            try:
+                await redis.expire(key, ttl_seconds)
+            except Exception:  # noqa: BLE001 - refresh is best-effort
+                log.warning("err_dedup_refresh_failed", key=key)
+    return keep, suppressed
+
+
+def transient_summary(lines: list[str]) -> list[str]:
+    """Collapse transient per-task failures into one aggregate line.
+
+    Returns an empty list below TRANSIENT_ERROR_EMAIL_THRESHOLD — a single
+    blip is log-only. Above it, one line reports how many tasks were
+    unreachable and with what error, instead of one email per task.
+    """
+    transient = [l for l in lines if is_transient_error(l)]
+    if len(transient) < TRANSIENT_ERROR_EMAIL_THRESHOLD:
+        return []
+    counts: Counter[str] = Counter(
+        error_type(line) or "unknown" for line in transient
+    )
+    breakdown = ", ".join(
+        f"{n}x {etype}" for etype, n in counts.most_common()
+    )
+    return [
+        f"ERROR on Nirvana [transient] {len(transient)} task(s) unreachable "
+        f"this cycle ({breakdown}) — retried automatically next cycle"
+    ]
+
+
+def recurring_note(suppressed: int) -> str:
+    """The line appended when a cycle reports new work but also has known
+    failures it deliberately did not re-send."""
+    if suppressed <= 0:
+        return ""
+    plural = "" if suppressed == 1 else "s"
+    return (
+        f"({suppressed} already-known error{plural} suppressed — "
+        f"unchanged from a previous notification)"
+    )
 
 
 def notable_events(events: list[str]) -> list[str]:
