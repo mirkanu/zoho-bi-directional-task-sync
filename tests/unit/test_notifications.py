@@ -551,3 +551,37 @@ def test_error_signature_falls_back_to_the_whole_line_when_unparseable():
     assert error_signature("ERROR on Nirvana weird A") != error_signature(
         "ERROR on Nirvana weird B"
     )
+
+
+@pytest.mark.asyncio
+async def test_dedupe_fails_open_when_redis_is_broken(complete_env, _clear_settings_cache):
+    """EDGE-6: a notification must never be the thing that breaks a sweep.
+    The dedup call sits outside send_cycle_summary's own try/except, so a
+    Redis outage must not raise. Failing open reports everything, exactly as
+    it would have before dedup existed — failing closed would hide a
+    deletion."""
+    from app.core.notifications import dedupe_recurring_errors_safe
+
+    class BrokenRedis:
+        async def set(self, *a, **kw):
+            raise RuntimeError("redis down")
+
+        async def expire(self, *a, **kw):
+            raise RuntimeError("redis down")
+
+    lines = [
+        "deleted Nirvana N1 <- Zoho Z1 missing",
+        'ERROR on Nirvana [ValueError] "T" (N2)',
+    ]
+    kept, suppressed = await dedupe_recurring_errors_safe(BrokenRedis(), lines)
+    assert kept == lines
+    assert suppressed == 0
+
+
+@pytest.mark.asyncio
+async def test_dedupe_safe_handles_a_missing_redis(complete_env, _clear_settings_cache):
+    from app.core.notifications import dedupe_recurring_errors_safe
+
+    lines = ["deleted Nirvana N1 <- Zoho Z1 missing"]
+    kept, suppressed = await dedupe_recurring_errors_safe(None, lines)
+    assert kept == lines and suppressed == 0

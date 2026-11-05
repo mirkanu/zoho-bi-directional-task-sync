@@ -11,7 +11,7 @@ from app.core.config import get_settings
 from app.core.hash import canonical_hash
 from app.core.logging import get_logger
 from app.core.notifications import (
-    dedupe_recurring_errors,
+    dedupe_recurring_errors_safe,
     is_transient_error,
     notable_events,
     recurring_note,
@@ -632,7 +632,7 @@ async def nirvana_poll_sweep(ctx: dict) -> None:
     # recurring failure reports once per 24h instead of once per cycle.
     transient = [e for e in notable if is_transient_error(e)]
     durable = [e for e in notable if not is_transient_error(e)]
-    to_email, suppressed = await dedupe_recurring_errors(ctx["redis"], durable)
+    to_email, suppressed = await dedupe_recurring_errors_safe(ctx.get("redis"), durable)
     to_email = [*to_email, *transient_summary(transient)]
     if suppressed and to_email:
         to_email = [*to_email, recurring_note(suppressed)]
@@ -917,7 +917,7 @@ async def orphan_sweep(ctx: dict) -> None:
         # Deletions always reach email — suppressing one would hide real data
         # loss. Recurring failures are deduped by signature so a task that
         # fails to delete every cycle reports once per 24h, not 96 times.
-        to_email, suppressed = await dedupe_recurring_errors(ctx["redis"], notable)
+        to_email, suppressed = await dedupe_recurring_errors_safe(ctx.get("redis"), notable)
         if suppressed and to_email:
             to_email = [*to_email, recurring_note(suppressed)]
         if suppressed:

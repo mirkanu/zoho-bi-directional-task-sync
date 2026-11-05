@@ -213,6 +213,26 @@ def transient_summary(lines: list[str]) -> list[str]:
     ]
 
 
+async def dedupe_recurring_errors_safe(
+    redis: "redis.asyncio.Redis | None",  # noqa: F821 - type only
+    lines: list[str],
+    ttl_seconds: int = ERR_DEDUP_TTL_SECONDS,
+) -> tuple[list[str], int]:
+    """`dedupe_recurring_errors` that cannot raise.
+
+    EDGE-6: a notification must never be the thing that breaks a sweep. The
+    dedup call sits outside `send_cycle_summary`'s own try/except, so a
+    Redis outage would otherwise raise inside the sweep's `finally` block.
+    On failure this fails OPEN — every line is reported, exactly as it would
+    have been before dedup existed. Failing closed would hide a deletion.
+    """
+    try:
+        return await dedupe_recurring_errors(redis, lines, ttl_seconds)
+    except Exception as exc:  # noqa: BLE001 - fail open by design
+        log.warning("err_dedup_failed", error=str(exc))
+        return list(lines), 0
+
+
 def recurring_note(suppressed: int) -> str:
     """The line appended when a cycle reports new work but also has known
     failures it deliberately did not re-send."""
