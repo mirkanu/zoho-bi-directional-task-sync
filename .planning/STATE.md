@@ -99,6 +99,22 @@ The operator reported 6 emails "2 days ago". Resend's send log is the authoritat
 
 Post-state: `sync_state` 86 rows (58 todoist, 28 nirvana), 0 flagged. Zero zts emails on 2026-11-07.
 
+### A completed Zoho task is UNLINKED, not deleted (2026-11-07)
+
+`orphan_sweep` deleted the Zoho counterpart whenever the Nirvana twin had vanished — including when that Zoho task was already in a terminal status (`Completed`). Deleting it destroyed the last remaining record of finished work, and contradicted the user's 2026-10-21 "keep terminal Status" decision that the trash walk already honours (trash + done routes to a terminal Status, never a delete).
+
+A completed Zoho task now takes the same path as a reassigned one: the `sync_state` row is dropped, the Zoho task is kept, the event is logged as `orphan_unlinked` and **nothing is emailed**. A task that is genuinely gone (204/404) still deletes its twin — E2E direction 7 is unchanged. Three unit tests cover it, including a regression guard that an open task is still deleted.
+
+### The poll was stamping rows it could not sync (2026-11-07)
+
+The live E2E caught this one: the production poll's 16:45 cron tick stamped the E2E's own direction-7 row, the ordering guard made `orphan_sweep` stand down on the second cycle, and the Nirvana twin survived — direction 7 failed.
+
+The mechanism is a production leak, not a test artefact. When the poll's priority-neutralising fetch found the Zoho task gone (the Zoho API answers **204** for a deleted record), the poll fell through, enqueued a sync that could only 404, and stamped the row as "poll processed". The stamp has a 30-minute TTL and the poll refreshed it every 15 minutes — because `last_hash` can never converge while the Zoho task is missing, every cycle took the same path. `orphan_sweep` therefore stood down on every cycle, forever: **a Nirvana twin whose Zoho task was deleted was never cleaned up**.
+
+The trigger is ordinary: the twin's canonical content must differ from `last_hash` — either it was edited after the last sync, or Zoho's priority was not the default 1. (The poll's quick path returns before any Zoho fetch when the hashes match, so an untouched twin never reached the stamp.) A live scan of all 86 `sync_state` rows found 0 rows currently in that state, so nothing was leaking today — but the trap was armed.
+
+The poll now stands down when the Zoho counterpart is gone: there is nothing to sync into, and no stamp, so `orphan_sweep`'s two-cycle detector owns the row as designed. Transient Zoho failures (auth, rate limit, 5xx) still fall through and enqueue — only a genuinely absent record makes the poll stand down.
+
 ### Quick Tasks Completed
 
 | # | Description | Date | Commit | Directory |
