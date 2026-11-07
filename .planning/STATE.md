@@ -115,6 +115,16 @@ The trigger is ordinary: the twin's canonical content must differ from `last_has
 
 The poll now stands down when the Zoho counterpart is gone: there is nothing to sync into, and no stamp, so `orphan_sweep`'s two-cycle detector owns the row as designed. Transient Zoho failures (auth, rate limit, 5xx) still fall through and enqueue — only a genuinely absent record makes the poll stand down.
 
+**Verified live, not just in unit tests.** The E2E was re-run timed so the production poll's 17:15 cron tick would land between direction 7's two orphan cycles — the exact collision that broke the 16:43 run. The tick hit the E2E's own row (Zoho task deleted) and stood down:
+
+```
+nirvana_poll_sweep_zoho_missing_stand_down  zoho_task_id=741520000018812011  "Zoho task is gone; orphan_sweep owns the two-cycle cleanup."
+nirvana_poll_sweep_complete                task_count=31  enqueued=0  events=0
+orphan_resolved                             zoho_task_id=741520000018812011  17:15:45
+```
+
+Cycle 2 resolved the row 44 seconds later and deleted the Nirvana twin. All 7 directions passed, exit 0, 3 notifications captured and 0 sent. Before the fix that same tick stamped the row and cycle 2 was skipped (`orphan_skipped_poll_processed`) — which is how the 16:43 run failed.
+
 ### Quick Tasks Completed
 
 | # | Description | Date | Commit | Directory |
