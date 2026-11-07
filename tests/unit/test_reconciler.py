@@ -2392,3 +2392,112 @@ async def test_orphan_genuinely_deleted_zoho_task_still_deletes_the_nirvana_twin
     assert (
         ctx["todoist_client"].delete.await_count >= 1
     ), "a genuinely deleted Zoho task must still delete its Nirvana twin"
+
+
+# ---------------------------------------------------------------------------
+# Completed Zoho tasks are UNLINKED, not deleted (2026-11-07)
+#
+# The Nirvana twin has already gone; the Zoho task is the last remaining
+# record of finished work. Deleting it destroys completed work — the exact
+# outcome the user's 2026-10-21 decision refused for the trash walk
+# ("trash + done" routes to a terminal Status, never a delete).
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_orphan_completed_zoho_task_is_unlinked_not_deleted(
+    complete_env, monkeypatch
+):
+    """The external task is gone AND the Zoho task is already Completed:
+    drop the link, DELETE NOTHING."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={
+            "data": [{
+                "id": "Z1",
+                "Owner": {"id": "test-user-id"},
+                "Status": "Completed",
+                "Subject": "Finished work",
+            }]
+        }
+    )
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+    await orphan_sweep(ctx)
+
+    # The record of completed work must survive.
+    mock_delete_zoho.assert_not_called()
+    # The link is dropped so the pair stops being synced.
+    sess.delete.assert_awaited()
+
+
+@pytest.mark.asyncio
+async def test_orphan_completed_zoho_task_sends_no_email(
+    complete_env, monkeypatch
+):
+    """Nothing was lost — the Zoho task is still there — so this must not
+    reach the operator's inbox."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={
+            "data": [{
+                "id": "Z1",
+                "Owner": {"id": "test-user-id"},
+                "Status": "Completed",
+            }]
+        }
+    )
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    _, _, mock_summary, _ = _common_orphan_patches(monkeypatch)
+    await orphan_sweep(ctx)
+
+    assert mock_summary.await_count == 1
+    lines = mock_summary.call_args.args[1]
+    assert lines == [], f"an unlink must not reach email, got {lines}"
+
+
+@pytest.mark.asyncio
+async def test_orphan_open_zoho_task_still_deleted_when_external_missing(
+    complete_env, monkeypatch
+):
+    """REGRESSION GUARD: a Zoho task that is NOT in a terminal status is
+    still a leftover, and a missing external task still deletes it. The
+    completed-task guard must not turn into a blanket amnesty."""
+    from app.worker.reconciler import orphan_sweep
+    from app.todoist.client import TodoistNotFoundError
+
+    state = _make_state(orphan_check_count=1)
+    factory, sess = _mock_session_factory_with_rows([state])
+    ctx = _make_reconciler_ctx()
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(
+        return_value={
+            "data": [{
+                "id": "Z1",
+                "Owner": {"id": "test-user-id"},
+                "Status": "In Progress",
+                "Subject": "Live work",
+            }]
+        }
+    )
+    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
+    await orphan_sweep(ctx)
+
+    mock_delete_zoho.assert_called_once()
+    assert mock_delete_zoho.call_args.args[0] == state.zoho_task_id
