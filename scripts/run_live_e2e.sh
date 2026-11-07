@@ -23,6 +23,13 @@
 # Exit 0 = all 7 propagation directions asserted.
 # Exit 1 = at least one direction failed (assertion or error printed).
 #
+# NOTIFICATIONS: the test sends NO email. It drives real deletes, so the
+# production notification path really fires — the test patches
+# resend.Emails.send_async to record instead of send, and prints what
+# would have gone out under "=== NOTIFICATIONS ===". Before that patch
+# (2026-11-07) each run sent three emails to the operator that were
+# indistinguishable from production incidents.
+#
 # Usage:
 #   ./scripts/run_live_e2e.sh
 #

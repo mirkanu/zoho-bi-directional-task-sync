@@ -23,6 +23,7 @@ import time
 from datetime import datetime, timezone
 
 import httpx
+import resend
 from arq import create_pool
 from arq.connections import RedisSettings
 from sqlalchemy import delete, or_, select
@@ -46,6 +47,34 @@ from app.zoho.writer import (
 log = get_logger(__name__)
 POLL_INTERVAL_S = 5
 POLL_TIMEOUT_S = 60
+
+# ---------------------------------------------------------------------------
+# Notification capture — the live E2E must never email the operator.
+#
+# This test drives REAL deletes against REAL Zoho and Nirvana records, so the
+# production notification path fires for real. On 2026-11-05 two runs sent six
+# emails that were indistinguishable from production incidents: three per run
+# (the legacy per-deletion email from the direction-6 setup, the poll's
+# "deleted Zoho ..." summary, and the orphan sweep's "deleted Nirvana ..."
+# summary). An operator seeing those has no way to tell a test run from a
+# real deletion — which is exactly the confusion this capture removes.
+#
+# Both notification paths funnel through resend.Emails.send_async, so patching
+# that ONE entry point suppresses everything without touching production code.
+# The emails are recorded rather than sent, and the summary at the end of the
+# run lists what WOULD have gone out.
+# ---------------------------------------------------------------------------
+CAPTURED_EMAILS: list[dict] = []
+
+
+async def _capture_email(params):
+    """Stand-in for resend.Emails.send_async — record, never send."""
+    CAPTURED_EMAILS.append(dict(params or {}))
+    log.info("e2e_email_captured", subject=(params or {}).get("subject"))
+    return {"id": "e2e-captured"}
+
+
+resend.Emails.send_async = _capture_email
 
 # Required keys in the ctx passed to nirvana_poll_sweep. Mirrors what
 # app/worker/settings.py::on_startup builds at worker startup — minus the
@@ -738,6 +767,21 @@ async def run_e2e() -> int:
             assert gone is True
             print(f"  OK — Nirvana {d7_nirvana_id} gone after Zoho {d7_zoho_id} delete")
 
+        # Notification summary. Nothing was sent — the capture above swallows
+        # every send — but the delete directions MUST still have produced
+        # notifications, otherwise the test has stopped covering the very
+        # thing the operator is emailed about.
+        print("\n=== NOTIFICATIONS ===")
+        print(f"  {len(CAPTURED_EMAILS)} captured, 0 sent")
+        for params in CAPTURED_EMAILS:
+            print(f"    would have sent: {params.get('subject')}")
+        if not s.zts_disable_notifications:
+            assert CAPTURED_EMAILS, (
+                "REGRESSION: no notification was captured. Either the Resend "
+                "capture is not installed — in which case this run emailed the "
+                "operator — or the delete directions stopped notifying."
+            )
+
         print("\n=== ALL 7 DIRECTION TESTS PASSED ===")
         return 0
 
@@ -806,6 +850,11 @@ async def run_e2e() -> int:
                 print(f"  WARNING: sync_state rows still present after cleanup: {leftovers!r}")
         except Exception as e:
             print(f"  (could not verify sync_state cleanup: {e})")
+
+        # 4. How many notifications this run WOULD have sent. Printed on every
+        #    path, including a failed one, so a future reader can tell at a
+        #    glance whether the run produced operator email.
+        print(f"  notifications: {len(CAPTURED_EMAILS)} captured, 0 sent")
 
         await nirvana.close()
         await task_provider.close()
