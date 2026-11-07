@@ -85,6 +85,20 @@ The operator reported an email "almost every day". Measured over the 30 days to 
 
 **Verification:** 465 unit tests pass (2 known pre-existing env-pollution failures). Live E2E exits 0 with `=== ALL 7 DIRECTION TESTS PASSED ===` against the rebuilt image — direction 7 still asserts the genuine-deletion branch. Deployed to `zoho-sync-worker`; all three switches unchanged (`false`). An owner scan of all 84 linked `sync_state` rows found **0 reassigned**, so nothing will be unlinked spuriously. Live in-container probe confirms: transient blip → silent, transient burst → one aggregate line, real error → first only, deletion → never suppressed.
 
+### The Nov 6 deletion was correct; the Nov 5 email burst was the E2E test (2026-11-07)
+
+The operator reported 6 emails "2 days ago". Resend's send log is the authoritative record here — `docker logs` is wiped on every container recreate, so the worker's own history cannot answer it.
+
+**All six were sent by the live E2E test**, in two runs on the morning of 2026-11-05 (08:48–08:51 and 09:00–09:02), three per run: the legacy per-deletion email from the direction-6 setup (`task_provider.delete()` without `notify=False`), the poll's `deleted Zoho …` summary, and the orphan sweep's `deleted Nirvana …` summary. Two independent proofs: the timestamps are off-cron-boundary (production `nirvana_poll_sweep` fires at :00/:15/:30/:45, `orphan_sweep` at :00), and the `sync_events` rows for those minutes are the E2E's own fixtures (create → trash → orphan, in that order, matching directions 6 and 7).
+
+**The test no longer emails.** `scripts/e2e_nirvana_test.py` now patches `resend.Emails.send_async` at module import to record instead of send, and prints what *would* have gone out under `=== NOTIFICATIONS ===`. A capture that receives nothing is treated as a regression: the delete directions must still notify.
+
+**The one email after the fix was a genuine, correct deletion.** Resend shows exactly one zts email on 2026-11-06 13:01 — `orphan_sweep: 1 deletion`. Forensics: the poll's `task_count` was 27 at 11:15 and 28 at 11:30 while two new Nirvana tasks were created at 11:23 and 11:24 — net −1, so Nirvana task `019fa86e-4ef3-7334-84d6-d8877b39d1ee` left the active set in that 15-minute window. It did **not** go to trash (`trashed_count` stayed 51, the account trash list 75) and it is absent from the account entirely today — **hard-deleted, not completed**. `orphan_sweep` flagged it on the first cycle (12:00) and deleted the leftover Zoho task `741520000018267003` on the second (13:00): the designed two-cycle confirmation, ~40 minutes after the Nirvana deletion. The event carried `zoho_missing: false, zoho_reassigned: false` — the Zoho task existed and was still the user's, so the 2026-11-05 reassignment fix did not misfire.
+
+**The 16-day gap in `sync_events` was not a blind spot.** `echo_suppressed` is written only when a task's *content* changes, so quiet rows leave no trail; the poll was seeing that task every cycle. And a task deleted from Nirvana is invisible to the poll by construction — it is a LIST walk. Only the per-row existence check in `orphan_sweep` can see it, which is what that sweep is for. The `task_count` arithmetic, not the event timestamps, is what pins the deletion to a 15-minute window.
+
+Post-state: `sync_state` 86 rows (58 todoist, 28 nirvana), 0 flagged. Zero zts emails on 2026-11-07.
+
 ### Quick Tasks Completed
 
 | # | Description | Date | Commit | Directory |
