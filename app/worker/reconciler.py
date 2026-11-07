@@ -394,7 +394,28 @@ async def _process_nirvana_task(
             zoho_record, settings.zoho_terminal_statuses_list
         )
         zoho_priority = zoho_norm_for_priority.priority
-    except (ZohoAuthError, ZohoNotFoundError, ZohoRateLimitError, ZohoAPIError) as exc:
+    except ZohoNotFoundError:
+        # The Zoho counterpart is GONE (the API answers 204 for a deleted
+        # record). There is nothing to sync into, and this row is not the
+        # poll's to resolve: direction 7 — Zoho deleted → Nirvana twin
+        # deleted — belongs to orphan_sweep's two-cycle detector.
+        #
+        # Standing down matters for the ORDERING GUARD too. The stamp at
+        # the bottom of this function (30-minute TTL) tells orphan_sweep to
+        # stand down for the same row, and the poll would REFRESH that stamp
+        # every 15 minutes: last_hash can never converge while the Zoho task
+        # is missing, so every cycle takes this same path. The row would be
+        # stranded forever and the Nirvana twin would never be cleaned up.
+        # (Found by the live E2E: the production poll's 16:45 tick stamped
+        # the E2E's own row and blocked its second orphan cycle.)
+        log.info(
+            "nirvana_poll_sweep_zoho_missing_stand_down",
+            zoho_task_id=state.zoho_task_id,
+            nirvana_id=nirvana_id,
+            hint="Zoho task is gone; orphan_sweep owns the two-cycle cleanup.",
+        )
+        return None
+    except (ZohoAuthError, ZohoRateLimitError, ZohoAPIError) as exc:
         # Fetch failed — fall through with Nirvana's placeholder and enqueue
         # rather than silently drop the row. Sync_task will resolve.
         log.warning(
@@ -432,7 +453,19 @@ async def _process_nirvana_task(
             zoho_norm = zoho_record_to_normalised(
                 (response.get("data") or [{}])[0], settings.zoho_terminal_statuses_list
             )
-        except (ZohoAuthError, ZohoNotFoundError, ZohoRateLimitError, ZohoAPIError) as exc:
+        except ZohoNotFoundError:
+            # Same rule as the priority fetch above: a missing Zoho task is
+            # not a transient failure, it is the end of the pair. Stand down
+            # and leave the row to orphan_sweep — and, crucially, do NOT
+            # stamp it as poll-processed.
+            log.info(
+                "nirvana_poll_sweep_zoho_missing_stand_down",
+                zoho_task_id=state.zoho_task_id,
+                nirvana_id=nirvana_id,
+                hint="Zoho task is gone; orphan_sweep owns the two-cycle cleanup.",
+            )
+            return None
+        except (ZohoAuthError, ZohoRateLimitError, ZohoAPIError) as exc:
             # Never let a failed guard swallow a real divergence — fall
             # through and enqueue. The kill-switch on orphan_sweep is the
             # backstop, not this guard.

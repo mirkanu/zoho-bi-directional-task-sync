@@ -2501,3 +2501,102 @@ async def test_orphan_open_zoho_task_still_deleted_when_external_missing(
 
     mock_delete_zoho.assert_called_once()
     assert mock_delete_zoho.call_args.args[0] == state.zoho_task_id
+
+
+# ---------------------------------------------------------------------------
+# The poll stands down when the Zoho counterpart is gone (2026-11-07)
+#
+# Direction 7 — Zoho deleted → Nirvana twin deleted — belongs to
+# orphan_sweep's two-cycle detector. The poll used to enqueue a doomed sync
+# AND stamp the row as "poll processed". That stamp (30-minute TTL) tells
+# orphan_sweep to stand down for the same row — and the poll REFRESHED it
+# every 15 minutes, because last_hash can never converge while the Zoho task
+# is missing. The row was stranded forever and the Nirvana twin was never
+# cleaned up. (Found by the live E2E: the production poll's 16:45 tick
+# stamped the E2E's own row and blocked its second orphan cycle.)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_stands_down_when_zoho_task_is_missing(
+    complete_env, monkeypatch
+):
+    """A deleted Zoho task must NOT be enqueued for and must NOT be stamped
+    as poll-processed — orphan_sweep owns that row's cleanup."""
+    from app.worker.reconciler import nirvana_poll_sweep
+    from app.zoho.client import ZohoNotFoundError
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+        {"id": "N1", "name": "Buy milk", "duedate": "2026-05-01",
+         "state": "next", "starred": False, "completed": None},
+    ])
+
+    state = MagicMock()
+    state.zoho_task_id = "Z1"
+    state.last_hash = "stale_hash_value"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+
+    # Zoho answers 204 for a deleted record.
+    ctx["zoho_client"].get_task = AsyncMock(
+        side_effect=ZohoNotFoundError("204 Not Found")
+    )
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr(
+        "app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana")
+    )
+    monkeypatch.setattr(
+        "app.worker.reconciler.token_state", {"access_token": "fake-token"}
+    )
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_not_called()
+    # The ordering-guard stamp is the only redis.set the poll makes.
+    ctx["redis"].set.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_nirvana_poll_sweep_transient_zoho_error_still_enqueues(
+    complete_env, monkeypatch
+):
+    """A TRANSIENT Zoho failure must not strand a real divergence — the poll
+    still enqueues and lets sync_task retry. Only a genuinely missing task
+    makes the poll stand down."""
+    from app.worker.reconciler import nirvana_poll_sweep
+    from app.zoho.client import ZohoAPIError
+
+    ctx = _make_nirvana_ctx()
+    ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
+    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+        {"id": "N1", "name": "Buy milk", "duedate": "2026-05-01",
+         "state": "next", "starred": False, "completed": None},
+    ])
+
+    state = MagicMock()
+    state.zoho_task_id = "Z1"
+    state.last_hash = "stale_hash_value"
+    factory, sess = _mock_session_factory_with_state(state)
+    ctx["session_factory"] = factory
+
+    ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoAPIError("500"))
+
+    mock_enqueue = AsyncMock(return_value=MagicMock())
+    monkeypatch.setattr(
+        "app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana")
+    )
+    monkeypatch.setattr(
+        "app.worker.reconciler.token_state", {"access_token": "fake-token"}
+    )
+    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
+    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+
+    await nirvana_poll_sweep(ctx)
+
+    mock_enqueue.assert_called_once()
+    assert mock_enqueue.call_args.args[1] == "Z1"
