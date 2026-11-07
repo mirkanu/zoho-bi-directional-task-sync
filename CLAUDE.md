@@ -39,7 +39,8 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
 
 - **Run after:** any change to `app/`, any worker image rebuild, before merging a PR that touches sync logic.
 - **Sends no email.** The test drives real deletes, so the production notification path really fires — but `scripts/e2e_nirvana_test.py` patches `resend.Emails.send_async` to record instead of send, and prints what *would* have gone out under `=== NOTIFICATIONS ===`. Before that patch (2026-11-07) every run sent **three** emails to the operator, indistinguishable from production incidents; two runs on 2026-11-05 produced six, which briefly looked like the notification dedup had failed. If zts emails ever line up with a test run again, check that the capture patch is still in place before suspecting production.
-- **Current coverage (2026-10-22, Phase 10 closed): all 7 directions pass.** The suite exits `0` with `=== ALL 7 DIRECTION TESTS PASSED ===`. Verified against the armed delete switches — directions 6 and 7 assert real deletions, not "preserved by kill-switch".
+- **Current coverage (2026-11-07): all 7 directions pass.** The suite exits `0` with `=== ALL 7 DIRECTION TESTS PASSED ===`. Verified against the armed delete switches — directions 6 and 7 assert real deletions, not "preserved by kill-switch".
+- **Direction 7 is timing-sensitive.** It drives two `orphan_sweep` cycles ~50 seconds apart, and the production poll runs every 15 minutes. If a poll tick lands inside that window it used to stamp the row as "poll processed", and the ordering guard made `orphan_sweep` stand down on cycle 2 — the twin survived and the direction failed. Fixed 2026-11-07: the poll now stands down when the Zoho counterpart is gone (there is nothing to sync into), so it no longer stamps. **If direction 7 fails with "still exists after two orphan cycles", check the worker logs for `orphan_skipped_poll_processed` before touching anything else.**
 
 | # | Direction | Drives via | Asserts |
 |---|-----------|------------|---------|
@@ -115,6 +116,18 @@ A Zoho task reassigned to a colleague still exists. The user's Nirvana twin is t
 It used to delete it. Verified against the live API on 2026-11-05: of four orphan deletions in the preceding 30 days, **three were Zoho tasks that still exist** (owned by other people), and one Nirvana task was destroyed twice a fortnight apart because the Zoho task keeps coming back reassigned. Each occurrence also produced one of the operator's emails.
 
 A task that is genuinely **gone** (404) still deletes its Nirvana twin — that is E2E direction 7 and is unchanged. The two-cycle confirmation applies to both cases. Do not merge "not mine" back into "missing": they need opposite handling.
+
+## Completed Zoho tasks are UNLINKED, not deleted (2026-11-07)
+
+A Zoho task already in a terminal status (`Completed`) whose Nirvana twin has vanished is the last remaining record of finished work. `orphan_sweep` **drops the link** (`sync_state` row deleted, Zoho task kept, logged as `orphan_unlinked_completed`, `sync_events.action='orphan_unlinked'`) rather than deleting it. It is log-only — no email.
+
+This is the same rule the trash walk already follows for a completed Nirvana task ("trash + done" routes to a terminal Status, never a delete). A task that is genuinely gone (204/404) still deletes its twin.
+
+## The poll stands down when the Zoho counterpart is gone (2026-11-07)
+
+`nirvana_poll_sweep` must NOT enqueue or stamp a row whose Zoho task no longer exists — there is nothing to sync into, and direction 7 (Zoho deleted → Nirvana twin deleted) belongs to `orphan_sweep`'s two-cycle detector.
+
+The stamp matters: it is the Redis ordering guard `zts:processed:{provider}:{external_task_id}` (30-minute TTL) that tells `orphan_sweep` to stand down for the same row. The poll used to stamp such a row every 15 minutes — `last_hash` can never converge while the Zoho task is missing — so `orphan_sweep` stood down forever and the Nirvana twin was never cleaned up. Transient Zoho failures (auth, rate limit, 5xx) still enqueue; only a genuinely absent record (the Zoho API answers **204** for a deleted record) makes the poll stand down.
 
 ## Key Facts
 
