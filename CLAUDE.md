@@ -164,6 +164,8 @@ This copy lives on the Hetzner dev box (`~/projects/zoho-todoist-sync`), importe
 - **Credentials:** the real values live in Doppler (`pi-gsdlabs-dev`/`dev`) under `ZOHO_*`, `TODOIST_*`, `NIRVANA_PAT`, `TASK_PROVIDER`, `ZTS_RESEND_API_KEY`, `ZTS_RESEND_SENDER_EMAIL`, `ZTS_DATABASE_URL`, `ZTS_REDIS_URL`. A local `.env` (gitignored) is written from them with `secret run` — never printed, never committed.
 - **Tests:** `scripts/verify/verify-local.sh` runs the unit suite with a sanitised environment. The app's own `.env` must NOT be in the environment when tests run: the real `TASK_PROVIDER` and `RESEND_SENDER_EMAIL` leak into the settings and change what the suite exercises.
 - **Two tests fail at the imported commit** (`test_sender_overridden_by_env_var`, `test_orphan_sweep_first_cycle_threshold_alert_emitted`) and one test module does not import (`tests/unit/test_backfill_descriptions.py`). All three fail identically on the production box, so they are pre-existing, not import damage.
+- **Local services:** `zts-dev-pg` (Postgres 16, `127.0.0.1:5432`, database `zoho_sync`) and `zts-dev-redis` (Redis 7, `127.0.0.1:6379`) run as plain Docker containers on this box. `.venv/bin/alembic upgrade head` migrates them; the local `.env` points `DATABASE_URL` and `REDIS_URL` at them.
+- **Zoho is not reachable from this box.** TLS to `api.zoho.eu` completes, but the HTTP request never returns — a curl with a 60-second timeout gets nothing. The app's startup calls `get_fields_metadata()`, so it cannot finish starting here; `httpx`'s default 5-second timeout is not the problem, the route is. Everything that talks to Zoho live — including `./scripts/run_live_e2e.sh` — must run on the old VPS.
 
 ---
 
