@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     # deletions. Keep ON until NirvanaClient is fixed AND a dry-run confirms
     # at least one Nirvana row survives a full cycle (memory
     # `2026-10-20-orphan-sweep-incident`).
+    #
+    # STATUS 2026-10-22: both guards met — a read-only dry-run showed 0 rows
+    # at the deletion threshold, and the live E2E passes all 7 directions with
+    # this path armed. The switch is now `false` (ARMED) in production. Set the
+    # env var to true to re-disarm; that is the ~90-second abort path.
+    # NOTE the value must be `false`, never empty — this field is a pydantic
+    # bool and Settings() is constructed at import time, so an empty value
+    # raises ValidationError and crashes the worker on startup.
     zts_disable_orphan_sweep: bool = False
     # Threshold: if orphan_sweep first-cycles more than this many rows in a
     # single sweep, log a warning at the end of the sweep. Catches anomalies
@@ -44,6 +52,31 @@ class Settings(BaseSettings):
     # extra confirmation for rows that the currently-active client wouldn't
     # normally be looking at.
     zts_orphan_mixed_provider_confirm_cycles: int = 3
+    # Operational kill-switch for the Nirvana-trash -> Zoho DELETE path
+    # (direction 6, the authoritative trash walk in
+    # app.worker.reconciler._process_nirvana_task). Added 2026-10-21
+    # (Phase 10 plan 03).
+    #
+    # ZTS_DISABLE_ORPHAN_SWEEP guards ONLY orphan_sweep(); it does NOT
+    # reach the poll's trash walk. Without its own switch that walk is a
+    # live, armed DELETE against real Zoho CRM records that no env var can
+    # stop. DEFAULT IS TRUE — the trash delete is OFF unless an operator
+    # explicitly sets ZTS_DISABLE_TRASH_DELETE=false.
+    # LIFTED 2026-10-21 under the dry-run gate; the live E2E passes direction 6
+    # with this path armed (verified 2026-10-22). Set the env var to true to
+    # re-disarm. Same empty-value warning as above: `false`, never empty.
+    zts_disable_trash_delete: bool = True
+
+    # Emergency mute for ALL outbound email (both send_cycle_summary and
+    # send_deletion_notification). Added 2026-10-21 after Phase 10 turned the
+    # sweeps' per-cycle summaries live: both crons run every ~15 minutes and
+    # send_cycle_summary fires on ANY event line, so routine syncs produced one
+    # email per cycle and would exhaust the Resend free daily quota.
+    #
+    # This mutes EMAIL ONLY. No sync, sweep, delete or DB write is affected —
+    # it is a notification-layer switch, not a data-path one. Default False so
+    # normal deployments keep their notifications.
+    zts_disable_notifications: bool = False
 
     @property
     def zoho_terminal_statuses_list(self) -> list[str]:

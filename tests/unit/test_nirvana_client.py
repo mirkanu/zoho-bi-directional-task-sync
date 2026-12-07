@@ -454,4 +454,4 @@ async def test_delete_delegates_to_delete_nirvana_task(complete_env):
     client = NirvanaClient(pat="pat")
     with patch("app.nirvana.writer.delete_nirvana_task", new=AsyncMock()) as mocked:
         await client.delete("N1", task_name="Buy milk")
-    mocked.assert_awaited_once_with("N1", client, task_name="Buy milk")
+    mocked.assert_awaited_once_with("N1", client, task_name="Buy milk", notify=True)

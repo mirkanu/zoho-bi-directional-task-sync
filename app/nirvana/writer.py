@@ -119,8 +119,16 @@ async def delete_nirvana_task(
     external_id: str,
     client: "NirvanaClient",
     task_name: str | None = None,
+    notify: bool = True,
 ) -> None:
-    """Soft-delete via state='trash' (spike 003: all other fields remain intact)."""
+    """Soft-delete via state='trash' (spike 003: all other fields remain intact).
+
+    `notify=False` suppresses the per-row email for batched callers
+    (`orphan_sweep`, which emits ONE cycle summary instead). The default
+    keeps every other caller's behaviour unchanged. The
+    `update_tasks([{"id": ..., "state": "trash"}])` call stays outside the
+    guard — `notify` controls the email only.
+    """
     await client.update_tasks([{"id": external_id, "state": "trash"}])
     log.info("nirvana_task_trashed", nirvana_id=external_id)
     display_name = task_name or external_id
@@ -128,11 +136,12 @@ async def delete_nirvana_task(
         f"<p><strong>Task:</strong> {task_name} <code>({external_id})</code></p>"
         if task_name else f"<p><strong>Task ID:</strong> <code>{external_id}</code></p>"
     )
-    await send_deletion_notification(
-        subject=f"[zoho-todoist-sync] Nirvana task deleted: {display_name}",
-        html=(
-            f"{name_line}"
-            f"<p>The Nirvana task was moved to trash by the sync service because the "
-            f"corresponding Zoho task was deleted or reassigned.</p>"
-        ),
-    )
+    if notify:
+        await send_deletion_notification(
+            subject=f"[zoho-todoist-sync] Nirvana task deleted: {display_name}",
+            html=(
+                f"{name_line}"
+                f"<p>The Nirvana task was moved to trash by the sync service because the "
+                f"corresponding Zoho task was deleted or reassigned.</p>"
+            ),
+        )

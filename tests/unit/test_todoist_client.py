@@ -264,4 +264,4 @@ async def test_provider_delete_delegates():
         "app.todoist.writer.delete_todoist_task", new=AsyncMock(return_value=None)
     ) as mock_delete:
         await client.delete("T1", task_name="X")
-    mock_delete.assert_awaited_once_with("T1", client._api, task_name="X")
+    mock_delete.assert_awaited_once_with("T1", client._api, task_name="X", notify=True)

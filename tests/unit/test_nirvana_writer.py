@@ -243,3 +243,23 @@ async def test_delete_nirvana_task_resend_failure_does_not_raise(complete_env, m
 
     # MUST NOT raise
     await delete_nirvana_task("N1", client=mock_client)
+
+
+@pytest.mark.asyncio
+async def test_delete_nirvana_task_notify_false_still_trashes(complete_env, monkeypatch):
+    """notify=False suppresses the per-row email but the trash-state update still runs."""
+    mock_client = AsyncMock()
+    mock_client.update_tasks = AsyncMock(return_value={})
+    sent = []
+
+    async def fake(params):
+        sent.append(params)
+
+    monkeypatch.setattr("resend.Emails.send_async", fake)
+    monkeypatch.setattr(resend, "api_key", "re_test_key")
+
+    await delete_nirvana_task("N1", client=mock_client, notify=False)
+
+    updates = mock_client.update_tasks.call_args.args[0]
+    assert updates == [{"id": "N1", "state": "trash"}]
+    assert len(sent) == 0

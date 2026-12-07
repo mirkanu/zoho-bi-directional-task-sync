@@ -238,6 +238,29 @@ async def test_delete_zoho_task_resend_failure_does_not_raise(httpx_mock, comple
     await delete_zoho_task("Z1", access_token="tok")  # must NOT raise
 
 
+async def test_delete_zoho_task_notify_false_sends_no_email(httpx_mock, complete_env, monkeypatch):
+    """Batched callers (orphan_sweep) pass notify=False and get ZERO emails — one cycle summary fires instead."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/Tasks/Z1",
+        method="DELETE",
+        status_code=200,
+        json={"data": [{"status": "success", "code": "SUCCESS", "details": {}, "message": "record deleted"}]},
+    )
+    sent = []
+
+    async def fake(p):
+        sent.append(p)
+
+    monkeypatch.setattr("resend.Emails.send_async", fake)
+    monkeypatch.setattr(resend, "api_key", "re_test_key")
+
+    await delete_zoho_task("Z1", access_token="tok", notify=False)
+
+    assert len(sent) == 0
+    # The DELETE still happened — notify controls the email only.
+    assert any(r.method == "DELETE" for r in httpx_mock.get_requests())
+
+
 # ---------------------------------------------------------------------------
 # write_todoist_id_to_zoho tests
 # ---------------------------------------------------------------------------

@@ -206,7 +206,7 @@ class NirvanaClient:
 
         await complete_nirvana_task(external_id, self)
 
-    async def delete(self, external_id: str, task_name: str | None = None) -> None:
+    async def delete(self, external_id: str, task_name: str | None = None, notify: bool = True) -> None:
         from app.nirvana.writer import delete_nirvana_task
 
-        await delete_nirvana_task(external_id, self, task_name=task_name)
+        await delete_nirvana_task(external_id, self, task_name=task_name, notify=notify)
