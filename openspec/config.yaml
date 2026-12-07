@@ -1,0 +1,59 @@
+schema: spec-driven
+
+# Project context (optional)
+# Add only constraints that should guide OpenSpec artifacts and workflows.
+# Include constraints an agent cannot infer by reading the code.
+# Keep general project documentation and discoverable codebase facts out.
+# Example:
+#   context: |
+#     Designs and tasks must cover Windows, macOS, and Linux
+#     Write all artifacts in Spanish
+context: |
+  Two-way sync between Zoho CRM Tasks and Todoist/Nirvana. Python 3.11+,
+  FastAPI, arq worker, Postgres, Redis. No UI.
+
+  Production runs as Docker services on the Hetzner VPS
+  (`oldvps:/home/services/zoho-todoist-sync`, compose in
+  `/home/services/hetzner-vps/docker-compose.yml`). A development copy lives
+  on the dev box at `~/projects/zoho-todoist-sync`; it was imported on
+  2026-12-07 and is the place where changes are made and reviewed.
+
+  Traps that a proposal must respect:
+  * The sync ORIGIN policy: only Zoho-created tasks propagate to Nirvana.
+    Nirvana-created tasks never auto-create a Zoho counterpart.
+  * The orphan sweep and the trash walk delete REAL Zoho records. Both have
+    kill-switches (`ZTS_DISABLE_ORPHAN_SWEEP`, `ZTS_DISABLE_TRASH_DELETE`)
+    that must stay armed until a read-only dry-run proves a full cycle is
+    safe. A sweep that first-cycles many rows at once is an incident signal,
+    not normal behaviour.
+  * Deletion paths notify by email through Resend. The free daily quota is
+    finite, so a change to the notification layer can break the whole
+    service by exhausting it.
+  * Priority mapping is not inverted (Zoho Highest -> Todoist 4), due dates
+    are always date-only, and the sync hash is canonical.
+  * `./scripts/run_live_e2e.sh` is the pre-deploy gate: it drives real Zoho,
+    Nirvana and Redis calls. Run it after any change under `app/`.
+  * Credentials live in Doppler and are read through the `secret` wrapper
+    only. Never print a value, never commit one.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always state what is out of scope
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing
