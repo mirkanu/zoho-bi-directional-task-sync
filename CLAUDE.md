@@ -147,9 +147,23 @@ The stamp matters: it is the Redis ordering guard `zts:processed:{provider}:{ext
 
 ## Planning
 
-All planning artifacts in `.planning/`. Workflow: `/gsd-plan-phase`, `/gsd-execute-phase`.
+The planning workflow on this box is **OpenSpec**.
 
-After every plan execution completes, run `/gsd-verify-work` before reporting done — do not wait for a dashboard trigger.
+- New work goes in `openspec/changes/<name>/` — a proposal, a spec delta, a design and tasks.
+- Propose with the `openspec-propose` skill, implement with `openspec-apply-change` (both are global, in `~/.agents/skills/`).
+- Review before calling it done: `/review` — it checks the uncommitted work against the change's spec, in a fresh subagent that cannot edit the files.
+- Archive with `openspec-archive-change` when the work lands.
+
+The old `.planning/` store is **frozen history** — plain markdown, still readable, nothing writes to it any more. It holds the reasoning behind past decisions.
+
+## Local development on the dev box
+
+This copy lives on the Hetzner dev box (`~/projects/zoho-todoist-sync`), imported from the production VPS on 2026-12-07. Production still runs from `oldvps:/home/services/zoho-todoist-sync`.
+
+- **Virtualenv:** `.venv` (Python 3.14 here; production runs 3.12). Create with `python3 -m venv .venv`, install with `.venv/bin/pip install -r requirements.txt -r requirements-dev.txt`.
+- **Credentials:** the real values live in Doppler (`pi-gsdlabs-dev`/`dev`) under `ZOHO_*`, `TODOIST_*`, `NIRVANA_PAT`, `TASK_PROVIDER`, `ZTS_RESEND_API_KEY`, `ZTS_RESEND_SENDER_EMAIL`, `ZTS_DATABASE_URL`, `ZTS_REDIS_URL`. A local `.env` (gitignored) is written from them with `secret run` — never printed, never committed.
+- **Tests:** `scripts/verify/verify-local.sh` runs the unit suite with a sanitised environment. The app's own `.env` must NOT be in the environment when tests run: the real `TASK_PROVIDER` and `RESEND_SENDER_EMAIL` leak into the settings and change what the suite exercises.
+- **Two tests fail at the imported commit** (`test_sender_overridden_by_env_var`, `test_orphan_sweep_first_cycle_threshold_alert_emitted`) and one test module does not import (`tests/unit/test_backfill_descriptions.py`). All three fail identically on the production box, so they are pre-existing, not import damage.
 
 ---
 
