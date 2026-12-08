@@ -112,7 +112,10 @@ async def on_startup(ctx: dict) -> None:
     # orphan_sweep can pick the correct one per row.
     ctx["nirvana_client"] = NirvanaClient(pat=settings.nirvana_pat)
 
-    meta = await zoho_client.get_fields_metadata("Tasks")
+    meta = await zoho_client.resolve_field_metadata(
+        "Tasks",
+        api_name_override=settings.zoho_todoist_task_id_field,
+    )
     zoho_field_cache["todoist_task_id_api_name"] = meta["todoist_task_id_api_name"]
 
     # Keep in-memory token fresh while the worker runs.

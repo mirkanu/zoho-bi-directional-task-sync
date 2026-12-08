@@ -10,9 +10,28 @@ log = get_logger(__name__)
 
 ZOHO_EU_BASE_URL = "https://www.zohoapis.eu/crm/v8"
 
+# The api_name of the Zoho custom field that holds the external task id.
+# Every linked Zoho record in production carries this field, so it is a
+# property of the Zoho org rather than something that has to be discovered
+# at runtime. It is the last-resort fallback when the field-metadata
+# endpoint cannot be read (see ZohoScopeError).
+DEFAULT_TODOIST_TASK_ID_API_NAME = "Todoist_Task_ID"
+
 
 class ZohoAuthError(Exception):
     """Raised on 401 — refresh token invalid or scope mismatch. Do NOT retry — stop and alert."""
+
+
+class ZohoScopeError(ZohoAuthError):
+    """Raised on 401 with code OAUTH_SCOPE_MISMATCH — the access token is
+    valid, but the OAuth client's granted scope does not cover the endpoint.
+
+    Subclasses ZohoAuthError so every existing `except ZohoAuthError`
+    handler keeps catching it. What it adds is the ability to tell the two
+    401s apart: a scope mismatch is a permissions problem that the service
+    can work around, while a plain 401 means the token itself is bad and
+    the fail-fast posture (INFRA-6) must still apply.
+    """
 
 
 class ZohoNotFoundError(Exception):
@@ -25,6 +44,24 @@ class ZohoRateLimitError(Exception):
 
 class ZohoAPIError(Exception):
     """Raised on other non-2xx responses (5xx, unexpected 4xx)."""
+
+
+def _is_scope_mismatch(resp: httpx.Response) -> bool:
+    """True when a 401 response body says the scope, not the token, is wrong.
+
+    Zoho answers a 401 for a scope problem with:
+        {"code": "OAUTH_SCOPE_MISMATCH", "message": "invalid oauth scope ..."}
+    A token problem answers with a different code (INVALID_TOKEN and
+    friends). The body may be absent or unparseable, in which case this
+    returns False and the caller raises the plain auth error — the safe
+    direction, because an unrecognised 401 must not be downgraded to a
+    tolerable condition.
+    """
+    try:
+        body = resp.json()
+    except Exception:
+        return False
+    return isinstance(body, dict) and body.get("code") == "OAUTH_SCOPE_MISMATCH"
 
 
 @dataclass
@@ -42,6 +79,14 @@ class ZohoClient:
     def _handle(self, resp: httpx.Response, context: str = "") -> Any:
         """Map Zoho non-2xx responses to typed exceptions. Returns parsed JSON on 2xx."""
         if resp.status_code == 401:
+            # A 401 is two different problems. OAUTH_SCOPE_MISMATCH means the
+            # token is fine but the client's granted scope does not cover
+            # this endpoint (the scope on the Zoho API console was reduced);
+            # anything else means the token itself is bad. Zoho puts the
+            # distinction in the response body, so read it rather than
+            # treating every 401 as an authentication failure.
+            if _is_scope_mismatch(resp):
+                raise ZohoScopeError(f"401 OAUTH_SCOPE_MISMATCH — {context}")
             raise ZohoAuthError(f"401 Unauthorized — {context}")
         if resp.status_code in (204, 404):
             raise ZohoNotFoundError(f"{resp.status_code} Not Found — {context}")
@@ -106,6 +151,67 @@ class ZohoClient:
         return {
             "todoist_task_id_api_name": todoist_field_api_name,
             "status_picklist_values": status_values,
+        }
+
+    async def resolve_field_metadata(
+        self,
+        module: str = "Tasks",
+        api_name_override: str = "",
+    ) -> dict:
+        """
+        Resolve the field metadata the sync needs, tolerating a reduced scope.
+
+        Returns the same shape as get_fields_metadata:
+          - todoist_task_id_api_name: the api_name of the custom field that
+            holds the external task id. Resolution order is: the explicit
+            override (ZOHO_TODOIST_TASK_ID_FIELD), then whatever Zoho
+            reports, then DEFAULT_TODOIST_TASK_ID_API_NAME.
+          - status_picklist_values: the Status picklist, or [] when it could
+            not be read.
+
+        The metadata endpoint requires ZohoCRM.settings.fields.ALL. That
+        scope lives on the OAuth client in the Zoho API console and can be
+        reduced at any time by anyone with access to it — which happened on
+        2026-12-05 and took the whole service down for three days. Only a
+        scope mismatch is tolerated here: a plain 401 (a genuinely bad
+        token) and every other error still propagate, so the fail-fast
+        posture for a broken token is preserved.
+        """
+        try:
+            meta = await self.get_fields_metadata(module)
+        except ZohoScopeError as exc:
+            api_name = (
+                api_name_override
+                or DEFAULT_TODOIST_TASK_ID_API_NAME
+            )
+            log.warning(
+                "zoho_field_metadata_unavailable",
+                module=module,
+                error=str(exc),
+                todoist_task_id_api_name=api_name,
+                hint=(
+                    "Zoho refused /settings/fields: the OAuth client's granted "
+                    "scope does not include ZohoCRM.settings.fields.ALL. The "
+                    "external-task-id field falls back to the configured "
+                    "override or the known default; the Status picklist is "
+                    "unavailable. Add the scope in the Zoho API console to "
+                    "restore it."
+                ),
+            )
+            return {
+                "todoist_task_id_api_name": api_name,
+                "status_picklist_values": [],
+                "metadata_available": False,
+                "field_found": False,
+            }
+
+        resolved = meta.get("todoist_task_id_api_name")
+        api_name = api_name_override or resolved or DEFAULT_TODOIST_TASK_ID_API_NAME
+        return {
+            "todoist_task_id_api_name": api_name,
+            "status_picklist_values": meta.get("status_picklist_values") or [],
+            "metadata_available": True,
+            "field_found": bool(resolved) or bool(api_name_override),
         }
 
     async def fetch_tasks_modified_since(

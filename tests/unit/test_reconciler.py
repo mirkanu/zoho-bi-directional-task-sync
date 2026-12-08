@@ -2600,3 +2600,105 @@ async def test_nirvana_poll_sweep_transient_zoho_error_still_enqueues(
 
     mock_enqueue.assert_called_once()
     assert mock_enqueue.call_args.args[1] == "Z1"
+
+
+# ---------------------------------------------------------------------------
+# Webhook renewal — non-fatal on refusal (2026-12-05 scope reduction).
+#
+# The Zoho notification channel registration lives behind a scope that was
+# withdrawn from the OAuth client on 2026-12-05, so Zoho refuses it with
+# 401 OAUTH_SCOPE_MISMATCH. The webhook is a NOTIFICATION channel; the sync
+# is carried by the poll sweeps. Failing the renewal would have turned a
+# degraded-but-syncing service into a dead one.
+# ---------------------------------------------------------------------------
+
+class _FakeResponse:
+    def __init__(self, status_code=200, payload=None):
+        self.status_code = status_code
+        self._payload = payload if payload is not None else {}
+
+    def json(self):
+        return self._payload
+
+
+@pytest.mark.asyncio
+async def test_renew_zoho_webhook_survives_refused_registration(monkeypatch, capsys):
+    """A refused channel registration is logged and does not raise."""
+    from app.worker import reconciler
+
+    class _FakeClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return None
+        async def post(self, *a, **kw):
+            return _FakeResponse(
+                status_code=401,
+                payload={
+                    "code": "OAUTH_SCOPE_MISMATCH",
+                    "message": "invalid oauth scope to access this URL",
+                },
+            )
+
+    monkeypatch.setattr(reconciler.httpx, "AsyncClient", lambda *a, **kw: _FakeClient())
+    monkeypatch.setattr(reconciler, "token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr(
+        reconciler, "get_settings",
+        lambda: MagicMock(zoho_todoist_task_id_field=""),
+    )
+
+    # Must not raise — this is the whole point.
+    await reconciler.renew_zoho_webhook({})
+
+    captured = capsys.readouterr()
+    assert "zoho_webhook_renewal_failed" in captured.out
+    assert "401" in captured.out
+
+
+@pytest.mark.asyncio
+async def test_renew_zoho_webhook_survives_transport_error(monkeypatch):
+    """A network failure during renewal is logged and does not raise."""
+    from app.worker import reconciler
+
+    class _FakeClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return None
+        async def post(self, *a, **kw):
+            raise RuntimeError("connection reset")
+
+    monkeypatch.setattr(reconciler.httpx, "AsyncClient", lambda *a, **kw: _FakeClient())
+    monkeypatch.setattr(reconciler, "token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr(
+        reconciler, "get_settings",
+        lambda: MagicMock(zoho_todoist_task_id_field=""),
+    )
+
+    await reconciler.renew_zoho_webhook({})
+
+
+@pytest.mark.asyncio
+async def test_renew_zoho_webhook_success_logs_renewal(monkeypatch, capsys):
+    """A successful renewal still logs the renewal."""
+    from app.worker import reconciler
+
+    class _FakeClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return None
+        async def post(self, *a, **kw):
+            return _FakeResponse(
+                status_code=200,
+                payload={"watch": [{"code": "SUCCESS"}]},
+            )
+
+    monkeypatch.setattr(reconciler.httpx, "AsyncClient", lambda *a, **kw: _FakeClient())
+    monkeypatch.setattr(reconciler, "token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr(
+        reconciler, "get_settings",
+        lambda: MagicMock(zoho_todoist_task_id_field=""),
+    )
+
+    await reconciler.renew_zoho_webhook({})
+
+    captured = capsys.readouterr()
+    assert "zoho_webhook_renewed" in captured.out

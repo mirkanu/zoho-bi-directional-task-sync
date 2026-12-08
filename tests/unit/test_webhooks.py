@@ -237,15 +237,17 @@ async def test_lifespan_wires_arq_redis_and_session_factory(monkeypatch, complet
     )
     monkeypatch.setattr("app.main.upsert_kv", AsyncMock())
 
-    # Stub ZohoClient
-    meta_return = {
-        "todoist_task_id_api_name": "Todoist_Task_ID",
-        "status_picklist_values": ["Completed"],
-    }
-    class FakeZohoClient:
-        def __init__(self, access_token): pass
+    # Stub ZohoClient — resolve_field_metadata() is inherited from the real
+    # client so the resolution rules are exercised, not mirrored here.
+    from app.zoho.client import ZohoClient
+
+    class FakeZohoClient(ZohoClient):
         async def get_fields_metadata(self, module="Tasks"):
-            return meta_return
+            return {
+                "todoist_task_id_api_name": "Todoist_Task_ID",
+                "status_picklist_values": ["Completed"],
+            }
+
     monkeypatch.setattr("app.main.ZohoClient", FakeZohoClient)
 
     # Stub task provider

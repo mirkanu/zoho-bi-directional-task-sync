@@ -48,6 +48,15 @@ async def renew_zoho_webhook(ctx: dict) -> None:
 
     Zoho caps channel_expiry to ~2 hours (bound by the OAuth access token TTL).
     Re-posting with the same channel_id extends the expiry.
+
+    A refused registration is logged and swallowed: the webhook is a
+    NOTIFICATION channel, and the sync is carried by the poll sweeps
+    (reconcile_sweep and nirvana_poll_sweep, both every 15 minutes) which
+    read Zoho and the external provider directly. The 2026-12-05 scope
+    reduction makes Zoho refuse this endpoint with
+    401 OAUTH_SCOPE_MISMATCH, and failing the renewal would have turned a
+    degraded-but-syncing service into a dead one — the same outage the
+    metadata path already suffered.
     """
     settings = get_settings()
     access_token = token_state["access_token"]
@@ -62,13 +71,36 @@ async def renew_zoho_webhook(ctx: dict) -> None:
             ).strftime("%Y-%m-%dT%H:%M:%S+00:00"),
         }]
     }
-    async with httpx.AsyncClient(timeout=15) as client:
-        resp = await client.post(
-            "https://www.zohoapis.eu/crm/v6/actions/watch",
-            headers={"Authorization": f"Zoho-oauthtoken {access_token}"},
-            json=payload,
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.post(
+                "https://www.zohoapis.eu/crm/v6/actions/watch",
+                headers={"Authorization": f"Zoho-oauthtoken {access_token}"},
+                json=payload,
+            )
+    except Exception as exc:
+        log.warning("zoho_webhook_renewal_failed", error=str(exc))
+        return
+
+    try:
+        result = resp.json()
+    except Exception:
+        result = {}
+
+    if resp.status_code >= 400:
+        log.warning(
+            "zoho_webhook_renewal_failed",
+            status_code=resp.status_code,
+            response=result,
+            hint=(
+                "Zoho refused the notification channel. The sync continues on "
+                "the 15-minute poll sweeps. A 401 OAUTH_SCOPE_MISMATCH means "
+                "the OAuth client's scope no longer covers "
+                "ZohoCRM.modules.watch.ALL."
+            ),
         )
-    result = resp.json()
+        return
+
     status = (result.get("watch") or [{}])[0].get("code", "UNKNOWN")
     if status == "SUCCESS":
         log.info("zoho_webhook_renewed")

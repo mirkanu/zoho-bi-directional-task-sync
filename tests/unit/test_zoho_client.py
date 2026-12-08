@@ -131,3 +131,200 @@ async def test_get_task_sends_oauth_header(httpx_mock):
     await client.get_task("123")
     req = httpx_mock.get_requests()[0]
     assert req.headers["Authorization"] == "Zoho-oauthtoken abc123"
+
+# ---------------------------------------------------------------------------
+# Scope tolerance — the 2026-12-05 scope reduction.
+#
+# Zoho cut the OAuth client's granted scope to
+# ZohoCRM.modules.tasks.ALL + ZohoCRM.settings.recycle_bin.UPDATE, so every
+# /settings/* endpoint began answering 401 OAUTH_SCOPE_MISMATCH. The service
+# had been calling /settings/fields at STARTUP, so it crash-looped and the
+# worker never started. These tests pin the tolerant behaviour.
+# ---------------------------------------------------------------------------
+
+SCOPE_ERROR_BODY = {
+    "code": "OAUTH_SCOPE_MISMATCH",
+    "details": {},
+    "message": "invalid oauth scope to access this URL",
+    "status": "error",
+}
+
+
+async def test_401_scope_mismatch_raises_scope_error(httpx_mock):
+    """A 401 whose body says OAUTH_SCOPE_MISMATCH is a scope problem."""
+    from app.zoho.client import ZohoScopeError
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json=SCOPE_ERROR_BODY,
+    )
+    client = ZohoClient(access_token="test-token")
+    with pytest.raises(ZohoScopeError):
+        await client.get_fields_metadata("Tasks")
+
+
+async def test_scope_error_is_a_zoho_auth_error(httpx_mock):
+    """ZohoScopeError subclasses ZohoAuthError, so existing handlers keep working."""
+    from app.zoho.client import ZohoAuthError, ZohoScopeError
+    assert issubclass(ZohoScopeError, ZohoAuthError)
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json=SCOPE_ERROR_BODY,
+    )
+    client = ZohoClient(access_token="test-token")
+    with pytest.raises(ZohoAuthError):
+        await client.get_fields_metadata("Tasks")
+
+
+async def test_401_without_scope_code_raises_plain_auth_error(httpx_mock):
+    """A 401 that is NOT a scope mismatch is a real token failure and must
+    stay fatal — the fail-fast posture for a broken token (INFRA-6)."""
+    from app.zoho.client import ZohoAuthError, ZohoScopeError
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json={"code": "INVALID_TOKEN", "message": "invalid token"},
+    )
+    client = ZohoClient(access_token="bad-token")
+    with pytest.raises(ZohoAuthError) as excinfo:
+        await client.get_fields_metadata("Tasks")
+    assert not isinstance(excinfo.value, ZohoScopeError)
+
+
+async def test_401_with_unparseable_body_raises_plain_auth_error(httpx_mock):
+    """An unrecognisable 401 body must NOT be downgraded to a tolerable
+    condition — the safe direction is to treat it as an auth failure."""
+    from app.zoho.client import ZohoAuthError, ZohoScopeError
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        text="<html>gateway error</html>",
+    )
+    client = ZohoClient(access_token="bad-token")
+    with pytest.raises(ZohoAuthError) as excinfo:
+        await client.get_fields_metadata("Tasks")
+    assert not isinstance(excinfo.value, ZohoScopeError)
+
+
+async def test_resolve_field_metadata_uses_default_when_scope_denied(httpx_mock):
+    """The scope-denied path resolves to the known default api_name and an
+    empty picklist, and does not raise."""
+    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json=SCOPE_ERROR_BODY,
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
+    assert meta["status_picklist_values"] == []
+    assert meta["metadata_available"] is False
+
+
+async def test_resolve_field_metadata_uses_override_when_scope_denied(httpx_mock):
+    """An explicit override wins over the default when metadata is denied."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json=SCOPE_ERROR_BODY,
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks", api_name_override="My_Field")
+    assert meta["todoist_task_id_api_name"] == "My_Field"
+    assert meta["metadata_available"] is False
+
+
+async def test_resolve_field_metadata_reads_values_when_available(httpx_mock):
+    """A successful read resolves the api_name and the picklist."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        json={"fields": [
+            {"api_name": "Todoist_Task_ID", "field_label": "Todoist Task ID",
+             "custom_field": True, "data_type": "text"},
+            {"api_name": "Status", "data_type": "picklist",
+             "pick_list_values": [{"actual_value": "Not Started", "display_value": "Not Started"},
+                                   {"actual_value": "Completed", "display_value": "Completed"}]},
+        ]},
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["todoist_task_id_api_name"] == "Todoist_Task_ID"
+    assert "Completed" in meta["status_picklist_values"]
+    assert meta["metadata_available"] is True
+
+
+async def test_resolve_field_metadata_override_beats_readable_value(httpx_mock):
+    """An explicit override wins even when Zoho could have answered."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        json={"fields": [
+            {"api_name": "Todoist_Task_ID", "field_label": "Todoist Task ID",
+             "custom_field": True, "data_type": "text"},
+        ]},
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks", api_name_override="Override_Field")
+    assert meta["todoist_task_id_api_name"] == "Override_Field"
+
+
+async def test_resolve_field_metadata_falls_back_when_field_not_found(httpx_mock):
+    """Readable metadata with no Todoist-labelled field resolves to the
+    default rather than to None — an unresolved api_name would make every
+    write_todoist_id_to_zoho raise and duplicate external tasks."""
+    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        json={"fields": [{"api_name": "Subject", "field_label": "Subject",
+                          "custom_field": False, "data_type": "text"}]},
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
+    assert meta["status_picklist_values"] == []
+    assert meta["metadata_available"] is True
+
+
+async def test_resolve_field_metadata_propagates_non_scope_errors(httpx_mock):
+    """A 500 is not a scope problem and must still propagate."""
+    from app.zoho.client import ZohoAPIError
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=500,
+        json={"code": "INTERNAL_ERROR"},
+    )
+    client = ZohoClient(access_token="test-token")
+    with pytest.raises(ZohoAPIError):
+        await client.resolve_field_metadata("Tasks")
+
+
+async def test_resolve_field_metadata_logs_warning_when_unavailable(httpx_mock, capsys):
+    """The scope refusal must be diagnosable from the logs."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json=SCOPE_ERROR_BODY,
+    )
+    client = ZohoClient(access_token="test-token")
+    await client.resolve_field_metadata("Tasks")
+    # structlog with the default PrintLoggerFactory writes to stdout, not
+    # through the stdlib logging module, so caplog does not see it.
+    captured = capsys.readouterr()
+    assert "zoho_field_metadata_unavailable" in captured.out
+    assert "/settings/fields" in captured.out
+
+
+async def test_resolve_field_metadata_logs_no_warning_when_available(httpx_mock, capsys):
+    """A successful read logs no unavailability warning."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        json={"fields": [
+            {"api_name": "Todoist_Task_ID", "field_label": "Todoist Task ID",
+             "custom_field": True, "data_type": "text"},
+        ]},
+    )
+    client = ZohoClient(access_token="test-token")
+    await client.resolve_field_metadata("Tasks")
+    captured = capsys.readouterr()
+    assert "zoho_field_metadata_unavailable" not in captured.out
