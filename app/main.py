@@ -75,7 +75,7 @@ async def lifespan(app: FastAPI):
 
     # 2. Resolve Todoist_Task_ID api_name + Status picklist via field metadata.
     #    resolve_field_metadata() tolerates a reduced Zoho OAuth scope: the
-    #    /settings/fields endpoint requires ZohoCRM.settings.fields.ALL, and
+    #    /settings/fields endpoint requires ZohoCRM.settings.fields.READ, and
     #    that scope can be withdrawn from the API console at any time. When it
     #    is, the api_name falls back to the configured override or the known
     #    default and the picklist comes back empty.

@@ -403,7 +403,7 @@ async def test_resolve_field_metadata_logs_warning_when_unavailable(httpx_mock, 
     assert "endpoint" in captured.out
     assert "/settings/fields?module=Tasks" in captured.out
     assert "required_scope" in captured.out
-    assert "ZohoCRM.settings.fields.ALL" in captured.out
+    assert "ZohoCRM.settings.fields.READ" in captured.out
     assert "cause" in captured.out
     assert "scope_mismatch" in captured.out
 

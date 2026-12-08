@@ -96,7 +96,7 @@ async def renew_zoho_webhook(ctx: dict) -> None:
                 "Zoho refused the notification channel. The sync continues on "
                 "the 15-minute poll sweeps. A 401 OAUTH_SCOPE_MISMATCH means "
                 "the OAuth client's scope no longer covers "
-                "ZohoCRM.modules.watch.ALL."
+                "ZohoCRM.notifications.CREATE (or .ALL)."
             ),
         )
         return

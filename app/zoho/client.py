@@ -116,7 +116,7 @@ class ZohoClient:
             (or None if not found — caller should log WARN and continue)
           - status_picklist_values: the list of actual_value strings from the Status picklist
             (or [] if Status is not a picklist field)
-        Required OAuth scope: ZohoCRM.settings.fields.ALL
+        Required OAuth scope: ZohoCRM.settings.fields.READ (or .ALL)
         """
         async with httpx.AsyncClient() as client:
             resp = await client.get(
@@ -169,7 +169,8 @@ class ZohoClient:
           - status_picklist_values: the Status picklist, or [] when it could
             not be read.
 
-        The metadata endpoint requires ZohoCRM.settings.fields.ALL. That
+        The metadata endpoint requires ZohoCRM.settings.fields.READ (or
+        .ALL). That
         scope lives on the OAuth client in the Zoho API console and can be
         reduced at any time by anyone with access to it — which happened on
         2026-12-05 and took the whole service down for three days.
@@ -197,7 +198,7 @@ class ZohoClient:
                 cause="scope_mismatch",
                 hint=(
                     "Zoho refused /settings/fields: the OAuth client's granted "
-                    "scope does not include ZohoCRM.settings.fields.ALL. The "
+                    "scope does not include ZohoCRM.settings.fields.READ. The "
                     "external-task-id field falls back to the configured "
                     "override or the known default; the Status picklist is "
                     "unavailable. Add the scope in the Zoho API console to "
@@ -225,7 +226,7 @@ class ZohoClient:
                     "override or the known default; the Status picklist is "
                     "unavailable. If this is a permissions problem, the "
                     "OAuth client's scope no longer includes "
-                    "ZohoCRM.settings.fields.ALL."
+                    "ZohoCRM.settings.fields.READ."
                 ),
             )
 
@@ -259,7 +260,7 @@ class ZohoClient:
         log.warning(
             "zoho_field_metadata_unavailable",
             endpoint=f"/settings/fields?module={module}",
-            required_scope="ZohoCRM.settings.fields.ALL",
+            required_scope="ZohoCRM.settings.fields.READ",
             module=module,
             error=error,
             cause=cause,

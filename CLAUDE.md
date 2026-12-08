@@ -150,7 +150,17 @@ The app now **tolerates** the reduced scope rather than dying on it:
 - `ZohoClient.resolve_field_metadata()` resolves the external-task-id field from `ZOHO_TODOIST_TASK_ID_FIELD`, else Zoho's answer, else the default `Todoist_Task_ID` (the value present on every linked Zoho record). The `Status` picklist is optional — it feeds one startup warning and nothing else.
 - `renew_zoho_webhook()` logs a refused channel registration and continues. The webhook is a *notification* channel; the 15-minute poll sweeps carry the sync without it.
 
-**The scope itself is restored in the Zoho API console, not here.** Adding `ZohoCRM.settings.fields.ALL` back would restore the metadata read, but the app-side fix is correct either way. If the scope is reduced again, the service keeps syncing and logs `zoho_field_metadata_unavailable` — that log line is the signal that the scope was cut.
+**The scope itself is restored in the Zoho API console, not here.** The scopes this client needs, by endpoint:
+
+| endpoint | scope it needs |
+|---|---|
+| `GET /crm/v8/settings/fields` (field metadata, `Status` picklist) | `ZohoCRM.settings.fields.READ` (or `.ALL`) |
+| `POST /crm/v6/actions/watch` (the notification channel) | `ZohoCRM.notifications.CREATE` (or `.ALL`) |
+| `GET /crm/v8/settings/recycle_bin` (read deleted records) | `ZohoCRM.settings.recycle_bin.READ` |
+
+The granted scope is whatever the OAuth client is authorised for in Zoho CRM (**Setup → Developer Space → APIs**). The app refreshes the token with no `scope` parameter, so it automatically inherits the client's full granted list — nothing in the app or `.env` needs to change when the scope is restored. `ZohoCRM.settings.recycle_bin.READ` is what makes API-level restore of a deleted Zoho record possible; without it only the Recycle Bin UI can restore one.
+
+If the scope is reduced again, the service keeps syncing and logs `zoho_field_metadata_unavailable` — that log line is the signal that the scope was cut.
 
 ## Key Facts
 
