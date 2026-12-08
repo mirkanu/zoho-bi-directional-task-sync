@@ -129,11 +129,34 @@ This is the same rule the trash walk already follows for a completed Nirvana tas
 
 The stamp matters: it is the Redis ordering guard `zts:processed:{provider}:{external_task_id}` (30-minute TTL) that tells `orphan_sweep` to stand down for the same row. The poll used to stamp such a row every 15 minutes — `last_hash` can never converge while the Zoho task is missing — so `orphan_sweep` stood down forever and the Nirvana twin was never cleaned up. Transient Zoho failures (auth, rate limit, 5xx) still enqueue; only a genuinely absent record (the Zoho API answers **204** for a deleted record) makes the poll stand down.
 
+## The Zoho OAuth scope can be reduced at any time (2026-12-08)
+
+**The sync was down from 2026-12-05 to 2026-12-08 because Zoho reduced the scope granted to the OAuth client.** The credentials never changed — a token refresh succeeds and the client id, secret and refresh token in `/home/services/.env.production` are byte-identical across every backup. What changed is the client's own scope list:
+
+```
+ZohoCRM.modules.tasks.ALL ZohoCRM.settings.recycle_bin.UPDATE
+```
+
+Only two endpoints are affected, and both answer **401 `OAUTH_SCOPE_MISMATCH`**:
+
+- `GET /crm/v8/settings/fields` — the field-metadata endpoint.
+- `POST /crm/v6/actions/watch` — the notification channel.
+
+Every Tasks CRUD endpoint still works (GET / GET-search / GET-id / POST / PUT / DELETE all 2xx), so the sync itself is fully functional.
+
+The app now **tolerates** the reduced scope rather than dying on it:
+
+- `ZohoScopeError` (a subclass of `ZohoAuthError`) is raised for a 401 whose body carries `code == "OAUTH_SCOPE_MISMATCH"`. **A plain 401 still fails the boot** — a genuinely bad token must not be downgraded to a degraded-but-running service.
+- `ZohoClient.resolve_field_metadata()` resolves the external-task-id field from `ZOHO_TODOIST_TASK_ID_FIELD`, else Zoho's answer, else the default `Todoist_Task_ID` (the value present on every linked Zoho record). The `Status` picklist is optional — it feeds one startup warning and nothing else.
+- `renew_zoho_webhook()` logs a refused channel registration and continues. The webhook is a *notification* channel; the 15-minute poll sweeps carry the sync without it.
+
+**The scope itself is restored in the Zoho API console, not here.** Adding `ZohoCRM.settings.fields.ALL` back would restore the metadata read, but the app-side fix is correct either way. If the scope is reduced again, the service keeps syncing and logs `zoho_field_metadata_unavailable` — that log line is the signal that the scope was cut.
+
 ## Key Facts
 
 - **Zoho org region**: EU (`crm.zoho.eu`, `www.zohoapis.eu`, `accounts.zoho.eu`)
 - **Todoist project ID**: `6gCPcWwM392GhXQh` ("Zoho (synced!) Make.com")
-- **Zoho custom field**: `Todoist Task ID` — already exists, already populated by Make.com. Exact `api_name` must be fetched from Zoho settings at startup (likely `Todoist_Task_ID` but verify).
+- **Zoho custom field**: `Todoist Task ID` — already exists, already populated by Make.com. Its `api_name` is **`Todoist_Task_ID`** — verified against live records, and now the documented fallback when the field-metadata endpoint cannot be read.
 - **ID linkage**: Bidirectional via `sync_state` DB table (zoho_task_id ↔ todoist_task_id) + Zoho custom field `Todoist_Task_ID`. No description footer — that approach was decided against and never implemented.
 - **Loop prevention**: Canonical hash of `{title, due_date (date-only), priority (Todoist int 1–4), is_completed}`. Echo = incoming hash matches stored hash → skip.
 
