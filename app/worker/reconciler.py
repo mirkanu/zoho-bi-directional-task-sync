@@ -101,6 +101,17 @@ async def renew_zoho_webhook(ctx: dict) -> None:
         )
         return
 
+    if not isinstance(result, dict):
+        # A 2xx with an unexpected body shape is still not worth a crash —
+        # the webhook is optional. Log it and move on.
+        log.warning(
+            "zoho_webhook_renewal_failed",
+            status_code=resp.status_code,
+            response=result,
+            hint="Unexpected response shape from the notification channel registration.",
+        )
+        return
+
     status = (result.get("watch") or [{}])[0].get("code", "UNKNOWN")
     if status == "SUCCESS":
         log.info("zoho_webhook_renewed")

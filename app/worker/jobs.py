@@ -46,6 +46,7 @@ from app.zoho.client import (
     ZohoAuthError,
     ZohoNotFoundError,
     ZohoRateLimitError,
+    ZohoScopeError,
 )
 from app.zoho.normalise import zoho_record_to_normalised
 from app.zoho.state import token_state, zoho_field_cache
@@ -113,6 +114,25 @@ async def sync_task(ctx: dict, zoho_task_id: str, source: str = "worker") -> Non
         await _execute_sync(
             zoho_task_id, session_factory, zoho_client, task_provider, job_try, source
         )
+    except ZohoScopeError as exc:
+        # The token is fine; the OAuth client's SCOPE no longer covers this
+        # endpoint. Refreshing the token cannot help — it is a permissions
+        # problem, not a stale credential — so do not churn a refresh and a
+        # retry. Give up on this job; the reconciler picks the task up again
+        # on its next pass, and the scope can be restored in the Zoho API
+        # console meanwhile.
+        log.warning(
+            "sync_task_scope_mismatch",
+            zoho_task_id=zoho_task_id,
+            attempt=job_try,
+            error=str(exc),
+            hint=(
+                "The OAuth client's granted scope does not cover this Zoho "
+                "endpoint. No token refresh will help — restore the scope in "
+                "the Zoho API console."
+            ),
+        )
+        return
     except ZohoAuthError as exc:
         # Token stale (proactive_refresh_loop updates token_state but not client.access_token).
         # Refresh now so the retry picks up the new token.

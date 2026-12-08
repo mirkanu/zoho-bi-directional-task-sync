@@ -230,7 +230,13 @@ class ZohoClient:
             )
 
         resolved = meta.get("todoist_task_id_api_name")
-        api_name = api_name_override or resolved or DEFAULT_TODOIST_TASK_ID_API_NAME
+        # A successful read beats the default: it is the live truth. If Zoho
+        # reports no such field, its answer is that there is none — do NOT
+        # substitute the constant here. The constant is a guess about an
+        # org we could not read; when Zoho told us the field does not
+        # exist, a write to it would fail inside the task path instead of
+        # failing cleanly here.
+        api_name = api_name_override or resolved
         return {
             "todoist_task_id_api_name": api_name,
             "status_picklist_values": meta.get("status_picklist_values") or [],
@@ -252,6 +258,8 @@ class ZohoClient:
         api_name = api_name_override or DEFAULT_TODOIST_TASK_ID_API_NAME
         log.warning(
             "zoho_field_metadata_unavailable",
+            endpoint=f"/settings/fields?module={module}",
+            required_scope="ZohoCRM.settings.fields.ALL",
             module=module,
             error=error,
             cause=cause,

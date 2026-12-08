@@ -122,6 +122,39 @@ broken token. Rejected: the service would start, look healthy, and fail
 every API call — worse than not starting at all, because the failure would
 be silent until a sweep noticed.
 
+### 3a. The scope exception is raised from the shared response handler
+
+**Decision.** `ZohoScopeError` is raised by the client's shared `_handle`,
+so it applies to any endpoint, not just `/settings/*`. The tolerance for
+it, however, lives in one place: `resolve_field_metadata`. Everywhere else
+a scope mismatch is a hard failure.
+
+**Why.** The distinction "permissions problem, not a token problem" is a
+property of the *response*, not of the endpoint, so it belongs where the
+response is read. But only the metadata read is *survivable*: the service
+can run without it. A scope reduction on a data endpoint (say `PUT /Tasks`)
+is not survivable — that is the sync itself — so it must not be swallowed
+by the same reasoning. `sync_task` therefore handles `ZohoScopeError`
+explicitly and before `ZohoAuthError`: it logs it, gives up on that job
+(no token refresh — refreshing cannot fix a permissions problem), and lets
+the reconciler pick the task up again. Nothing is deleted and nothing is
+silently skipped.
+
+### 3b. A successful read beats the default, all the way
+
+**Decision.** When the metadata *can* be read, its answer is the answer.
+The `Todoist_Task_ID` default applies only when the endpoint could not be
+read at all.
+
+**Why.** The default is a guess about an org we could not read. When Zoho
+*could* be read and reported no field labelled "Todoist", it has told us
+the field does not exist — substituting a guessed name there would turn a
+clean early refusal (`write_todoist_id_to_zoho` refuses to write an
+unresolved api_name) into a runtime `PUT` to a field that does not exist,
+failing deeper in the task path where it is swallowed as non-fatal. The
+"field not found" warning still fires either way, so the situation stays
+diagnosable.
+
 ### 4. Non-fatal webhook renewal, with the refusal recorded
 
 **Decision.** A refused `POST /crm/v6/actions/watch` is logged and the

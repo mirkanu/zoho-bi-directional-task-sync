@@ -406,9 +406,6 @@ def test_cron_jobs_registered(complete_env):
 @pytest.mark.asyncio
 async def test_on_startup_survives_scope_denied_field_metadata(complete_env):
     """A scope-denied /settings/fields must not stop the worker starting."""
-    import importlib
-    import app.worker.settings as ws_mod
-    importlib.reload(ws_mod)
     from app.worker.settings import on_startup
     from app.zoho.state import zoho_field_cache
 
@@ -422,18 +419,19 @@ async def test_on_startup_survives_scope_denied_field_metadata(complete_env):
 
     future_dt = datetime.now(timezone.utc) + timedelta(hours=1)
 
-    async def fake_refresh_loop(ts, sf):
-        pass
-
     # The real client's resolve_field_metadata() handles the scope error
     # internally; here we assert the worker startup path uses it and
-    # completes.
+    # completes. No importlib.reload() — reloading the module in place
+    # would replace its attributes for every later test in the session.
     from app.zoho.client import ZohoClient
 
     class ScopeDeniedClient(ZohoClient):
         async def get_fields_metadata(self, module="Tasks"):
             from app.zoho.client import ZohoScopeError
             raise ZohoScopeError("401 OAUTH_SCOPE_MISMATCH — GET /settings/fields")
+
+    async def fake_refresh_loop(ts, sf):
+        pass
 
     with patch("app.worker.settings.create_async_engine", return_value=fake_engine), \
          patch("app.worker.settings.async_sessionmaker", return_value=fake_session_factory), \

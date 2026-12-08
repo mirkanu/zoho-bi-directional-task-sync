@@ -2702,3 +2702,26 @@ async def test_renew_zoho_webhook_success_logs_renewal(monkeypatch, capsys):
 
     captured = capsys.readouterr()
     assert "zoho_webhook_renewed" in captured.out
+
+
+@pytest.mark.asyncio
+async def test_renew_zoho_webhook_survives_unexpected_body_shape(monkeypatch):
+    """A 2xx with a non-dict body must not raise — the webhook is optional
+    and an unexpected shape is not worth crashing a sweep over."""
+    from app.worker import reconciler
+
+    class _FakeClient:
+        def __init__(self, *a, **kw): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return None
+        async def post(self, *a, **kw):
+            return _FakeResponse(status_code=200, payload=["unexpected"])
+
+    monkeypatch.setattr(reconciler.httpx, "AsyncClient", lambda *a, **kw: _FakeClient())
+    monkeypatch.setattr(reconciler, "token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr(
+        reconciler, "get_settings",
+        lambda: MagicMock(zoho_todoist_task_id_field=""),
+    )
+
+    await reconciler.renew_zoho_webhook({})

@@ -772,3 +772,38 @@ async def test_todoist_provider_priority_mismatch_still_triggers_write(complete_
     # and zoho_hash == last_hash → sync direction external_to_zoho.
     mock_update_zoho.assert_called_once()
     ctx["task_provider"].update.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Scope mismatch — a permissions problem, not a stale token.
+#
+# ZohoScopeError subclasses ZohoAuthError, so without an explicit branch it
+# would inherit the "refresh the token and retry" handling. Refreshing
+# cannot help: the token is valid, the client's scope is not.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_sync_task_scope_mismatch_does_not_refresh_the_token(complete_env):
+    """A scope mismatch gives up on the job instead of churning a token
+    refresh that cannot fix a permissions problem."""
+    from app.worker.jobs import sync_task
+    from app.zoho.client import ZohoScopeError
+
+    ctx = _make_ctx(lock_acquired=True, job_try=1)
+    ctx["zoho_client"].get_task = AsyncMock(
+        side_effect=ZohoScopeError("401 OAUTH_SCOPE_MISMATCH — GET /Tasks/Z1")
+    )
+
+    factory, sess = _mock_session_factory_with_state(None)
+    ctx["session_factory"] = factory
+
+    with (
+        patch("app.worker.jobs.token_state", {"access_token": "tok"}),
+        patch("app.zoho.token_manager.refresh_access_token", new_callable=AsyncMock) as refresh_mock,
+    ):
+        # No Retry is raised — the job is abandoned, and the reconciler
+        # picks the task up again on its next pass.
+        await sync_task(ctx, "Z1")
+
+    refresh_mock.assert_not_called()
+    ctx["redis"].delete.assert_called_once_with("lock:sync:Z1")

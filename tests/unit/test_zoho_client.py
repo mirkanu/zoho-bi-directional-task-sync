@@ -269,11 +269,11 @@ async def test_resolve_field_metadata_override_beats_readable_value(httpx_mock):
     assert meta["todoist_task_id_api_name"] == "Override_Field"
 
 
-async def test_resolve_field_metadata_falls_back_when_field_not_found(httpx_mock):
-    """Readable metadata with no Todoist-labelled field resolves to the
-    default rather than to None — an unresolved api_name would make every
-    write_todoist_id_to_zoho raise and duplicate external tasks."""
-    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
+async def test_resolve_field_metadata_reports_zohos_answer_when_no_field_exists(httpx_mock):
+    """Readable metadata with no Todoist-labelled field resolves to Zoho's
+    own answer (no such field) rather than to a constant — Zoho has just
+    told us the field does not exist, and writing to a guessed field name
+    would fail inside the task path instead of failing cleanly here."""
     httpx_mock.add_response(
         url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
         json={"fields": [{"api_name": "Subject", "field_label": "Subject",
@@ -281,9 +281,10 @@ async def test_resolve_field_metadata_falls_back_when_field_not_found(httpx_mock
     )
     client = ZohoClient(access_token="test-token")
     meta = await client.resolve_field_metadata("Tasks")
-    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
+    assert not meta["todoist_task_id_api_name"]
     assert meta["status_picklist_values"] == []
     assert meta["metadata_available"] is True
+    assert meta["field_found"] is False
 
 
 async def test_resolve_field_metadata_tolerates_non_auth_read_failures(httpx_mock):
@@ -394,6 +395,17 @@ async def test_resolve_field_metadata_logs_warning_when_unavailable(httpx_mock, 
     captured = capsys.readouterr()
     assert "zoho_field_metadata_unavailable" in captured.out
     assert "/settings/fields" in captured.out
+    # The endpoint and the required scope are structured fields, not only
+    # prose — the warning has to be queryable, not just greppable.
+    # (structlog renders key=value in some runs and JSON in others, depending
+    # on whether configure_logging() has run — assert on the key and the
+    # value, not on the renderer.)
+    assert "endpoint" in captured.out
+    assert "/settings/fields?module=Tasks" in captured.out
+    assert "required_scope" in captured.out
+    assert "ZohoCRM.settings.fields.ALL" in captured.out
+    assert "cause" in captured.out
+    assert "scope_mismatch" in captured.out
 
 
 async def test_resolve_field_metadata_logs_no_warning_when_available(httpx_mock, capsys):
