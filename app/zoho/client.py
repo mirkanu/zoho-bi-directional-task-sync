@@ -172,23 +172,29 @@ class ZohoClient:
         The metadata endpoint requires ZohoCRM.settings.fields.ALL. That
         scope lives on the OAuth client in the Zoho API console and can be
         reduced at any time by anyone with access to it — which happened on
-        2026-12-05 and took the whole service down for three days. Only a
-        scope mismatch is tolerated here: a plain 401 (a genuinely bad
-        token) and every other error still propagate, so the fail-fast
-        posture for a broken token is preserved.
+        2026-12-05 and took the whole service down for three days.
+
+        What is tolerated, and what is not:
+
+        * A scope mismatch (401 with code OAUTH_SCOPE_MISMATCH) — tolerated.
+          The scope was withdrawn; the token is fine.
+        * Any other failure to READ the endpoint — a 403, a 404, a 429, a
+          5xx, or a transport error — tolerated. The endpoint being
+          unreadable is not a reason to refuse to start: the service can
+          run on the known default field name, and the failure is logged.
+        * A plain 401 (a genuinely bad or expired token) — NOT tolerated.
+          That is an authentication failure, not a permissions problem, and
+          the fail-fast posture for a broken token (INFRA-6) still applies.
+          The same applies to any other ZohoAuthError.
         """
         try:
             meta = await self.get_fields_metadata(module)
         except ZohoScopeError as exc:
-            api_name = (
-                api_name_override
-                or DEFAULT_TODOIST_TASK_ID_API_NAME
-            )
-            log.warning(
-                "zoho_field_metadata_unavailable",
-                module=module,
+            return self._metadata_unavailable(
+                module,
+                api_name_override,
                 error=str(exc),
-                todoist_task_id_api_name=api_name,
+                cause="scope_mismatch",
                 hint=(
                     "Zoho refused /settings/fields: the OAuth client's granted "
                     "scope does not include ZohoCRM.settings.fields.ALL. The "
@@ -198,12 +204,30 @@ class ZohoClient:
                     "restore it."
                 ),
             )
-            return {
-                "todoist_task_id_api_name": api_name,
-                "status_picklist_values": [],
-                "metadata_available": False,
-                "field_found": False,
-            }
+        except ZohoAuthError:
+            # A 401 that is not a scope mismatch: the token itself is bad.
+            # That must still stop the service — do not downgrade a broken
+            # token to a degraded-but-running service.
+            raise
+        except Exception as exc:
+            # Anything else that stopped the endpoint from being read
+            # (403/404/429/5xx, or a transport error). The metadata is
+            # nice-to-have; the service is not. Log it and carry on with
+            # the known default.
+            return self._metadata_unavailable(
+                module,
+                api_name_override,
+                error=f"{type(exc).__name__}: {exc}",
+                cause="unreadable",
+                hint=(
+                    "GET /settings/fields could not be read. The "
+                    "external-task-id field falls back to the configured "
+                    "override or the known default; the Status picklist is "
+                    "unavailable. If this is a permissions problem, the "
+                    "OAuth client's scope no longer includes "
+                    "ZohoCRM.settings.fields.ALL."
+                ),
+            )
 
         resolved = meta.get("todoist_task_id_api_name")
         api_name = api_name_override or resolved or DEFAULT_TODOIST_TASK_ID_API_NAME
@@ -212,6 +236,33 @@ class ZohoClient:
             "status_picklist_values": meta.get("status_picklist_values") or [],
             "metadata_available": True,
             "field_found": bool(resolved) or bool(api_name_override),
+        }
+
+    def _metadata_unavailable(
+        self,
+        module: str,
+        api_name_override: str,
+        error: str,
+        cause: str,
+        hint: str,
+    ) -> dict:
+        """The metadata could not be read. Fall back to a known-good field
+        name and say so loudly — this is the signal that the Zoho scope was
+        cut, and it must be greppable."""
+        api_name = api_name_override or DEFAULT_TODOIST_TASK_ID_API_NAME
+        log.warning(
+            "zoho_field_metadata_unavailable",
+            module=module,
+            error=error,
+            cause=cause,
+            todoist_task_id_api_name=api_name,
+            hint=hint,
+        )
+        return {
+            "todoist_task_id_api_name": api_name,
+            "status_picklist_values": [],
+            "metadata_available": False,
+            "field_found": False,
         }
 
     async def fetch_tasks_modified_since(

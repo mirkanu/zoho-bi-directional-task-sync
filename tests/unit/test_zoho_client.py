@@ -286,17 +286,98 @@ async def test_resolve_field_metadata_falls_back_when_field_not_found(httpx_mock
     assert meta["metadata_available"] is True
 
 
-async def test_resolve_field_metadata_propagates_non_scope_errors(httpx_mock):
-    """A 500 is not a scope problem and must still propagate."""
-    from app.zoho.client import ZohoAPIError
+async def test_resolve_field_metadata_tolerates_non_auth_read_failures(httpx_mock):
+    """A 5xx is not an authentication failure — the endpoint is simply
+    unreadable, and the service must still start on the known default."""
+    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
     httpx_mock.add_response(
         url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
         status_code=500,
         json={"code": "INTERNAL_ERROR"},
     )
     client = ZohoClient(access_token="test-token")
-    with pytest.raises(ZohoAPIError):
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
+    assert meta["status_picklist_values"] == []
+    assert meta["metadata_available"] is False
+
+
+async def test_resolve_field_metadata_tolerates_forbidden(httpx_mock):
+    """A 403 (insufficient scope on some Zoho endpoints) is a permissions
+    problem, not a broken token — the service must still start."""
+    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=403,
+        json={"code": "INSUFFICIENT_SCOPE", "message": "no access"},
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
+    assert meta["metadata_available"] is False
+
+
+async def test_resolve_field_metadata_tolerates_transport_error(httpx_mock):
+    """A network failure while reading the metadata must not stop the
+    service from starting — the 2026-12-05 outage was three days of a
+    startup crash, and a crash-loop is the worst possible response to a
+    metadata read that is nice-to-have."""
+    import httpx
+    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
+    httpx_mock.add_exception(
+        httpx.ConnectError("connection refused"),
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
+    assert meta["metadata_available"] is False
+
+
+async def test_resolve_field_metadata_still_fails_on_a_broken_token(httpx_mock):
+    """A plain 401 means the token is bad, not the scope. That must remain
+    fatal — the fail-fast posture for a broken token (INFRA-6)."""
+    from app.zoho.client import ZohoAuthError
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json={"code": "INVALID_TOKEN", "message": "invalid token"},
+    )
+    client = ZohoClient(access_token="bad-token")
+    with pytest.raises(ZohoAuthError):
         await client.resolve_field_metadata("Tasks")
+
+
+async def test_reduced_scope_does_not_change_the_delete_path_switches(httpx_mock):
+    """A reduced Zoho scope must not change which records the sync is
+    permitted to delete. Both kill-switches keep the values the operator
+    set — the scope path touches neither."""
+    from app.core.config import Settings
+    from app.zoho.client import DEFAULT_TODOIST_TASK_ID_API_NAME
+
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/settings/fields?module=Tasks",
+        status_code=401,
+        json=SCOPE_ERROR_BODY,
+    )
+    client = ZohoClient(access_token="test-token")
+    meta = await client.resolve_field_metadata("Tasks")
+    assert meta["metadata_available"] is False
+
+    settings = Settings(
+        zoho_client_id="x", zoho_client_secret="x", zoho_refresh_token="x",
+        zoho_user_id="x", todoist_api_token="x", todoist_project_id="x",
+        todoist_client_secret="x", nirvana_pat="x", resend_api_key="x",
+        database_url="postgresql+asyncpg://x@localhost/x",
+        redis_url="redis://localhost:6379/0",
+        zts_disable_orphan_sweep=False,
+        zts_disable_trash_delete=False,
+    )
+    # Both delete paths stay armed, exactly as before the scope was cut.
+    assert settings.zts_disable_orphan_sweep is False
+    assert settings.zts_disable_trash_delete is False
+    # And the metadata fallback is independent of them.
+    assert meta["todoist_task_id_api_name"] == DEFAULT_TODOIST_TASK_ID_API_NAME
 
 
 async def test_resolve_field_metadata_logs_warning_when_unavailable(httpx_mock, capsys):

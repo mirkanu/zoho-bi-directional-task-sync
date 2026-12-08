@@ -11,7 +11,8 @@ application calls.
 ### Requirement: Service starts when Zoho field metadata cannot be read
 The service SHALL start successfully when Zoho's field-metadata endpoint
 cannot be read, and SHALL resolve the external-task-id field from a
-configured override or a documented default.
+configured override or a documented default. A failed *read* of that
+endpoint SHALL NOT stop the service; a failed *authentication* SHALL.
 
 #### Scenario: Field metadata endpoint denies access
 - **WHEN** the service starts and the Zoho field-metadata endpoint answers
@@ -19,6 +20,20 @@ configured override or a documented default.
 - **THEN** the service starts successfully instead of failing its startup
 - **AND** the external-task-id field resolves to the configured override if
   one is set, otherwise to the documented default field name
+
+#### Scenario: Field metadata cannot be read for any other reason
+- **WHEN** the service starts and the Zoho field-metadata endpoint cannot
+  be read — refused, missing, rate-limited, failing, or unreachable
+- **THEN** the service starts successfully instead of failing its startup
+- **AND** the external-task-id field resolves to the configured override if
+  one is set, otherwise to the documented default field name
+
+#### Scenario: The access token itself is invalid
+- **WHEN** the service starts and Zoho rejects the access token itself
+  rather than refusing the endpoint
+- **THEN** the service does not start
+- **AND** the authentication failure is not downgraded to a
+  degraded-but-running service
 
 #### Scenario: Override is configured and metadata is readable
 - **WHEN** the service starts, an override is configured, and the Zoho
@@ -29,7 +44,8 @@ configured override or a documented default.
 - **WHEN** the service starts, the Zoho field-metadata endpoint responds
   successfully, and no override is configured
 - **THEN** the external-task-id field resolves to the value reported by
-  Zoho
+  Zoho, or to the documented default field name when Zoho reports no such
+  field
 
 #### Scenario: Field metadata cannot be read
 - **WHEN** the service starts and the Zoho field-metadata endpoint cannot be

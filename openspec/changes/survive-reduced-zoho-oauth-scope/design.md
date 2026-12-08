@@ -59,6 +59,15 @@ failure in someone else's admin console, and it is the behaviour that
 caused a three-day outage in the first place. A metadata read that the
 service can survive losing must not be fatal.
 
+**Consequence worth stating.** The fallback is also used when Zoho *can* be
+read but reports no field with `Todoist` in its label. The api_name is then
+the default constant rather than `None`, so the write-back path attempts a
+`PUT` to a field that may not exist. Zoho rejects that write, the failure
+is caught non-fatally by the job runner, and the sync continues — the same
+outcome as before this change, when an unresolved api_name raised the same
+error one step earlier. What the fallback buys is that the common case
+(field present, scope missing) writes correctly instead of failing.
+
 ### 2. A tolerant client method, not a try/except at each call site
 
 **Decision.** Add one method to `app/zoho/client.py` that returns the
@@ -80,21 +89,38 @@ endpoint is not permitted". The client already knows the difference: it can
 read the response body's `code` field, which Zoho sets to
 `OAUTH_SCOPE_MISMATCH` for a scope problem.
 
-### 3. Distinguish scope errors from token errors
+### 3. Tolerate a failed read; a broken token still fails the boot
 
 **Decision.** The client raises a distinct exception for a 401 whose body
-says `OAUTH_SCOPE_MISMATCH`. The tolerant path catches that; a plain 401
-(a bad or expired token) still propagates and still fails the boot.
+says `OAUTH_SCOPE_MISMATCH`. The tolerant path catches that, and it also
+catches every *other* failure to read the endpoint — a 403, a 404, a 429, a
+5xx, or a transport error. A plain 401 (a bad or expired token) still
+propagates and still fails the boot.
 
-**Why.** A blanket "401 on settings → use the fallback" would also mask a
-genuinely broken token. The token lifecycle is deliberately fail-fast
-(`INFRA-6`: refresh failure stops the service), and a real auth failure
-must not be silently downgraded to a degraded-but-running service. Zoho
-gives us the distinction for free in the response body.
+**Why.** The first version of this change tolerated *only* the scope
+mismatch. That was too narrow for the requirement it was written against —
+"the service starts when the field-metadata endpoint cannot be read" — and
+too narrow for the failure it exists to prevent. The 2026-12-05 outage was
+three days of a startup crash-loop: the service refused to run because a
+nice-to-have metadata read failed. A rule that says "only one specific
+error is survivable" keeps that fragility for every other error, including
+the transient network blips that will eventually happen at 03:00.
+
+The one failure that must stay fatal is an *authentication* failure. The
+token lifecycle is deliberately fail-fast (`INFRA-6`: refresh failure stops
+the service), and a real auth failure must not be silently downgraded to a
+degraded-but-running service. Zoho gives us the distinction for free in the
+response body: `OAUTH_SCOPE_MISMATCH` for a permissions problem, anything
+else for a token problem.
 
 **Alternative considered.** Treat every 401 as fatal at startup, and any
 error as tolerable. Rejected: it conflates two different failures with
 opposite correct responses.
+
+**Alternative considered.** Treat every error as tolerable, including a
+broken token. Rejected: the service would start, look healthy, and fail
+every API call — worse than not starting at all, because the failure would
+be silent until a sweep noticed.
 
 ### 4. Non-fatal webhook renewal, with the refusal recorded
 
@@ -111,16 +137,18 @@ the next 15-minute sweep rather than instantly), not correctness.
 reproduce the same outage by a different route, and the sweep that carries
 the sync does not depend on it.
 
-### 5. The env override takes precedence over the default, and both are
-overridden by a successful read
+### 5. The env override wins over Zoho's answer; Zoho's answer wins over
+the default
 
 **Decision.** Resolution order: explicit `ZOHO_TODOIST_TASK_ID_FIELD` →
-successful metadata read → the `Todoist_Task_ID` default.
+Zoho's answer (when it reports such a field) → the `Todoist_Task_ID`
+default.
 
 **Why.** An explicit operator override must win — it is the only way to
-point the service at a differently-named custom field. A successful read
-must beat the default, because it is the live truth. The default is the
-last resort, and is correct for this Zoho org.
+point the service at a differently-named custom field, and it is the only
+way to override a stale default. A successful read must beat the default,
+because it is the live truth. The default is the last resort, and is
+correct for this Zoho org.
 
 **Note on the current behaviour.** `ZOHO_TODOIST_TASK_ID_FIELD` is currently
 *logged and never used* — `app/core/config.py:13` defines it and
