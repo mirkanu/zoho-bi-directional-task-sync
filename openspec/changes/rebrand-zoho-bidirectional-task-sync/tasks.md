@@ -28,9 +28,9 @@
 
 ## 5. Verification and commit
 
-- [ ] 5.1 Run `grep -rn "zoho-todoist-sync" README.md` and verify the only remaining hits are intentional (if any), and record the surviving old-name identifiers outside the README — the `[zoho-todoist-sync]` email subject prefixes in `app/zoho/writer.py`, `app/nirvana/writer.py` and `app/todoist/writer.py`, the `pyproject.toml` package name, the production path `/home/services/zoho-todoist-sync`, the dev checkout path, the script mount paths, and the incident-recovery scripts
-- [ ] 5.2 Confirm no file under `app/` was modified (`git diff --stat -- app/`) and that no env var name, Docker service name or production path changed, and verify `git diff --name-only` lists only `README.md` and the OpenSpec change artefacts
-- [ ] 5.3 Commit and push the README rewrite, then verify the renamed repository's README renders with the new title, both providers documented and the four mechanisms present (`git push` succeeds against the new remote)
+- [x] 5.1 Run `grep -rn "zoho-todoist-sync" README.md` and verify the only remaining hits are intentional (if any), and record the surviving old-name identifiers outside the README — the `[zoho-todoist-sync]` email subject prefixes in `app/zoho/writer.py`, `app/nirvana/writer.py` and `app/todoist/writer.py`, the `pyproject.toml` package name, the production path `/home/services/zoho-todoist-sync`, the dev checkout path, the script mount paths, and the incident-recovery scripts
+- [x] 5.2 Confirm no file under `app/` was modified (`git diff --stat -- app/`) and that no env var name, Docker service name or production path changed, and verify `git diff --name-only` lists only `README.md` and the OpenSpec change artefacts
+- [x] 5.3 Commit and push the README rewrite, then verify the renamed repository's README renders with the new title, both providers documented and the four mechanisms present (`git push` succeeds against the new remote)
 
 ## Workflow follow-up
 
