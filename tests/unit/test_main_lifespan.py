@@ -10,6 +10,24 @@ from fastapi import FastAPI
 from app.zoho.state import token_state, zoho_field_cache
 
 
+def _fake_zoho_client(meta_mock):
+    """Build a ZohoClient subclass whose ONLY mocked method is the HTTP
+    fetch of field metadata.
+
+    resolve_field_metadata() is inherited from the real client, so the
+    override > Zoho value > default precedence is exercised rather than
+    mirrored here — a mirrored copy would drift from the implementation
+    this file is supposed to be testing.
+    """
+    from app.zoho.client import ZohoClient
+
+    class _Fake(ZohoClient):
+        async def get_fields_metadata(self, module="Tasks"):
+            return await meta_mock(module)
+
+    return _Fake
+
+
 @pytest.fixture(autouse=True)
 def _reset_state():
     token_state.clear()
@@ -52,11 +70,7 @@ def _patched_lifespan(monkeypatch, complete_env):
         "todoist_task_id_api_name": "Todoist_Task_ID",
         "status_picklist_values": ["Not Started", "Completed"],
     })
-    class FakeClient:
-        def __init__(self, access_token): self.access_token = access_token
-        async def get_fields_metadata(self, module="Tasks"):
-            return await meta_mock(module)
-    monkeypatch.setattr("app.main.ZohoClient", FakeClient)
+    monkeypatch.setattr("app.main.ZohoClient", _fake_zoho_client(meta_mock))
 
     # No-op refresh loop (so create_task doesn't actually loop forever).
     async def fake_loop(ts, sf):
@@ -201,11 +215,7 @@ async def test_lifespan_initialises_todoist_client_and_runs_startup_sync(
         "todoist_task_id_api_name": "Todoist_Task_ID",
         "status_picklist_values": ["Completed"],
     })
-    class FakeZohoClient:
-        def __init__(self, access_token): pass
-        async def get_fields_metadata(self, module="Tasks"):
-            return await meta_mock(module)
-    monkeypatch.setattr("app.main.ZohoClient", FakeZohoClient)
+    monkeypatch.setattr("app.main.ZohoClient", _fake_zoho_client(meta_mock))
 
     async def fake_loop(ts, sf):
         await asyncio.sleep(3600)
@@ -276,11 +286,7 @@ async def test_lifespan_skips_startup_sync_when_nirvana_active(monkeypatch, comp
         "todoist_task_id_api_name": "Todoist_Task_ID",
         "status_picklist_values": ["Completed"],
     })
-    class FakeZohoClient:
-        def __init__(self, access_token): pass
-        async def get_fields_metadata(self, module="Tasks"):
-            return await meta_mock(module)
-    monkeypatch.setattr("app.main.ZohoClient", FakeZohoClient)
+    monkeypatch.setattr("app.main.ZohoClient", _fake_zoho_client(meta_mock))
 
     async def fake_loop(ts, sf):
         await asyncio.sleep(3600)
@@ -337,11 +343,7 @@ async def test_lifespan_startup_sync_failure_propagates(monkeypatch, complete_en
         "todoist_task_id_api_name": "Todoist_Task_ID",
         "status_picklist_values": ["Completed"],
     })
-    class FakeZohoClient:
-        def __init__(self, access_token): pass
-        async def get_fields_metadata(self, module="Tasks"):
-            return await meta_mock(module)
-    monkeypatch.setattr("app.main.ZohoClient", FakeZohoClient)
+    monkeypatch.setattr("app.main.ZohoClient", _fake_zoho_client(meta_mock))
 
     async def fake_loop(ts, sf):
         await asyncio.sleep(3600)
@@ -361,3 +363,84 @@ async def test_lifespan_startup_sync_failure_propagates(monkeypatch, complete_en
     with pytest.raises(TodoistAuthError):
         async with lifespan(app):
             pass
+
+
+# ---------------------------------------------------------------------------
+# Scope tolerance at startup — the 2026-12-05 outage.
+#
+# The web service called GET /settings/fields at STARTUP, so the scope
+# reduction on the Zoho OAuth client made it crash-loop, and the worker
+# (which depends_on web being healthy) never started at all. These tests
+# pin that startup now survives the reduced scope.
+# ---------------------------------------------------------------------------
+
+async def test_lifespan_starts_when_field_metadata_is_scope_denied(
+    _patched_lifespan, monkeypatch
+):
+    """A scope-denied /settings/fields must not fail the startup."""
+    from app.zoho.client import ZohoScopeError
+
+    async def denied(module="Tasks"):
+        raise ZohoScopeError("401 OAUTH_SCOPE_MISMATCH — GET /settings/fields?module=Tasks")
+
+    monkeypatch.setattr(
+        "app.main.ZohoClient",
+        _fake_zoho_client(AsyncMock(side_effect=denied)),
+    )
+
+    from app.main import lifespan
+    app = FastAPI()
+    async with lifespan(app):
+        # The api_name falls back to the known default rather than None.
+        assert zoho_field_cache["todoist_task_id_api_name"] == "Todoist_Task_ID"
+        # The picklist is unavailable, not empty-and-valid.
+        assert zoho_field_cache["status_picklist_values"] == []
+
+
+async def test_lifespan_uses_override_when_field_metadata_is_scope_denied(
+    _patched_lifespan, monkeypatch
+):
+    """An explicit ZOHO_TODOIST_TASK_ID_FIELD override wins over the default."""
+    from app.core.config import get_settings
+    from app.zoho.client import ZohoScopeError
+
+    async def denied(module="Tasks"):
+        raise ZohoScopeError("401 OAUTH_SCOPE_MISMATCH — GET /settings/fields?module=Tasks")
+
+    monkeypatch.setattr(
+        "app.main.ZohoClient",
+        _fake_zoho_client(AsyncMock(side_effect=denied)),
+    )
+    monkeypatch.setenv("ZOHO_TODOIST_TASK_ID_FIELD", "My_Custom_Field")
+    get_settings.cache_clear()
+
+    from app.main import lifespan
+    app = FastAPI()
+    async with lifespan(app):
+        assert zoho_field_cache["todoist_task_id_api_name"] == "My_Custom_Field"
+
+
+async def test_lifespan_does_not_warn_about_missing_terminal_status_when_picklist_unavailable(
+    _patched_lifespan, monkeypatch, caplog
+):
+    """An unreadable picklist is NOT the same as a picklist that lacks a
+    terminal status — the latter warning must not fire for the former."""
+    from app.zoho.client import ZohoScopeError
+
+    async def denied(module="Tasks"):
+        raise ZohoScopeError("401 OAUTH_SCOPE_MISMATCH — GET /settings/fields?module=Tasks")
+
+    monkeypatch.setattr(
+        "app.main.ZohoClient",
+        _fake_zoho_client(AsyncMock(side_effect=denied)),
+    )
+
+    from app.main import lifespan
+    app = FastAPI()
+    with caplog.at_level(logging.WARNING):
+        async with lifespan(app):
+            pass
+    warn_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert not any(
+        "zoho_terminal_status_not_in_picklist" in r.getMessage() for r in warn_records
+    )

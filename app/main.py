@@ -74,27 +74,43 @@ async def lifespan(app: FastAPI):
     token_state["expires_at"] = expires_at
 
     # 2. Resolve Todoist_Task_ID api_name + Status picklist via field metadata.
+    #    resolve_field_metadata() tolerates a reduced Zoho OAuth scope: the
+    #    /settings/fields endpoint requires ZohoCRM.settings.fields.ALL, and
+    #    that scope can be withdrawn from the API console at any time. When it
+    #    is, the api_name falls back to the configured override or the known
+    #    default and the picklist comes back empty.
     client = ZohoClient(access_token=access_token)
-    meta = await client.get_fields_metadata("Tasks")
+    meta = await client.resolve_field_metadata(
+        "Tasks",
+        api_name_override=settings.zoho_todoist_task_id_field,
+    )
     zoho_field_cache["todoist_task_id_api_name"] = meta["todoist_task_id_api_name"]
     zoho_field_cache["status_picklist_values"] = meta["status_picklist_values"]
 
-    if not meta["todoist_task_id_api_name"]:
+    # The field was not found by label AND no override was configured — the
+    # api_name fell back to the known default, so say so. Distinct from
+    # "metadata unavailable" (a reduced scope), which the client already
+    # logged: there the field may well exist, we simply could not read it.
+    if meta.get("metadata_available") and not meta.get("field_found"):
         _log.warning("zoho_todoist_task_id_field_not_found")
         log.warning(
             "zoho_todoist_task_id_field_not_found",
             hint="No custom field with 'Todoist' in field_label — check Zoho Tasks module settings.",
         )
+
     # Pitfall 5: verify configured terminal statuses exist in the live picklist.
-    picklist = set(meta["status_picklist_values"])
-    for status in settings.zoho_terminal_statuses_list:
-        if picklist and status not in picklist:
-            _log.warning("zoho_terminal_status_not_in_picklist")
-            log.warning(
-                "zoho_terminal_status_not_in_picklist",
-                configured_status=status,
-                available_status_values=sorted(picklist),
-            )
+    # Only meaningful when the picklist was actually read — an empty picklist
+    # means "unavailable" (reduced scope), not "no such status".
+    if meta.get("metadata_available"):
+        picklist = set(meta["status_picklist_values"])
+        for status in settings.zoho_terminal_statuses_list:
+            if picklist and status not in picklist:
+                _log.warning("zoho_terminal_status_not_in_picklist")
+                log.warning(
+                    "zoho_terminal_status_not_in_picklist",
+                    configured_status=status,
+                    available_status_values=sorted(picklist),
+                )
 
     # 3. Start the proactive refresh loop as a background asyncio task.
     refresh_task = asyncio.create_task(

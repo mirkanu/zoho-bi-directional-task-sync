@@ -143,7 +143,7 @@ Python 3.12 · FastAPI · arq · SQLAlchemy · PostgreSQL · Redis · Zoho CRM A
 | `ZOHO_USER_ID` | Your Zoho user ID |
 | `ZOHO_REGION` | `eu` or `com` depending on your Zoho account region |
 | `ZOHO_ORG_ID` | Your Zoho organisation ID (for task URL generation) |
-| `ZOHO_TODOIST_TASK_ID_FIELD` | API name of the Zoho custom field holding the external task ID; resolved at startup if left empty |
+| `ZOHO_TODOIST_TASK_ID_FIELD` | API name of the Zoho custom field holding the external task ID. Left empty, it is resolved at startup from Zoho's field metadata, falling back to `Todoist_Task_ID` if that cannot be read. Set, it **overrides** both — use it when the field is named something else |
 | `ZOHO_TERMINAL_STATUSES` | Comma-separated Zoho statuses treated as completed (default `Completed`) |
 | `ZOHO_JOB_DEFER_SECS` | Seconds to defer a webhook job (default `2`) |
 | `TODOIST_API_TOKEN` | Todoist personal API token |

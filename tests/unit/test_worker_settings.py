@@ -105,7 +105,12 @@ async def test_on_startup_populates_ctx(complete_env):
         pass
 
     fake_zoho_client = MagicMock()
-    fake_zoho_client.get_fields_metadata = AsyncMock(return_value={"todoist_task_id_api_name": "Todoist_Task_ID"})
+    fake_zoho_client.resolve_field_metadata = AsyncMock(return_value={
+        "todoist_task_id_api_name": "Todoist_Task_ID",
+        "status_picklist_values": ["Not Started", "Completed"],
+        "metadata_available": True,
+        "field_found": True,
+    })
 
     with patch("app.worker.settings.create_async_engine", return_value=fake_engine), \
          patch("app.worker.settings.async_sessionmaker", return_value=fake_session_factory), \
@@ -162,7 +167,12 @@ async def test_on_startup_launches_proactive_refresh_loop(complete_env):
     mock_loop = MagicMock(return_value=sentinel_coro)
 
     fake_zoho_client2 = MagicMock()
-    fake_zoho_client2.get_fields_metadata = AsyncMock(return_value={"todoist_task_id_api_name": "Todoist_Task_ID"})
+    fake_zoho_client2.resolve_field_metadata = AsyncMock(return_value={
+        "todoist_task_id_api_name": "Todoist_Task_ID",
+        "status_picklist_values": ["Not Started", "Completed"],
+        "metadata_available": True,
+        "field_found": True,
+    })
 
     with patch("app.worker.settings.create_async_engine", return_value=fake_engine), \
          patch("app.worker.settings.async_sessionmaker", return_value=fake_session_factory), \
@@ -382,3 +392,64 @@ def test_cron_jobs_registered(complete_env):
     assert daily.timeout_s is not None
     assert renew.timeout_s is not None
     assert nirvana.timeout_s is not None
+
+
+# ---------------------------------------------------------------------------
+# Scope tolerance at worker startup — the 2026-12-05 outage.
+#
+# The worker called GET /settings/fields at startup, so the Zoho scope
+# reduction meant it could never start. The worker is the half of the
+# service that actually does the syncing; if it cannot start, nothing
+# syncs at all.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_on_startup_survives_scope_denied_field_metadata(complete_env):
+    """A scope-denied /settings/fields must not stop the worker starting."""
+    from app.worker.settings import on_startup
+    from app.zoho.state import zoho_field_cache
+
+    zoho_field_cache.clear()
+
+    fake_engine = MagicMock()
+    fake_session = AsyncMock()
+    fake_session.__aenter__ = AsyncMock(return_value=fake_session)
+    fake_session.__aexit__ = AsyncMock(return_value=None)
+    fake_session_factory = MagicMock(return_value=fake_session)
+
+    future_dt = datetime.now(timezone.utc) + timedelta(hours=1)
+
+    # The real client's resolve_field_metadata() handles the scope error
+    # internally; here we assert the worker startup path uses it and
+    # completes. No importlib.reload() — reloading the module in place
+    # would replace its attributes for every later test in the session.
+    from app.zoho.client import ZohoClient
+
+    class ScopeDeniedClient(ZohoClient):
+        async def get_fields_metadata(self, module="Tasks"):
+            from app.zoho.client import ZohoScopeError
+            raise ZohoScopeError("401 OAUTH_SCOPE_MISMATCH — GET /settings/fields")
+
+    async def fake_refresh_loop(ts, sf):
+        pass
+
+    with patch("app.worker.settings.create_async_engine", return_value=fake_engine), \
+         patch("app.worker.settings.async_sessionmaker", return_value=fake_session_factory), \
+         patch("app.worker.settings.load_token_from_kv", new_callable=AsyncMock, return_value=(None, None)), \
+         patch("app.worker.settings.refresh_access_token", new_callable=AsyncMock, return_value=("new_tok", future_dt)), \
+         patch("app.worker.settings.upsert_kv", new_callable=AsyncMock), \
+         patch("app.worker.settings.ZohoClient", ScopeDeniedClient), \
+         patch("app.worker.settings.get_provider"), \
+         patch("app.worker.settings.TodoistClient"), \
+         patch("app.worker.settings.NirvanaClient"), \
+         patch("app.worker.settings.resend"), \
+         patch("app.worker.settings.proactive_refresh_loop", new=AsyncMock(return_value=fake_refresh_loop(None, None))):
+
+        ctx = {}
+        await on_startup(ctx)
+
+    assert "zoho_client" in ctx
+    assert "task_provider" in ctx
+    # The api_name still resolved — to the known default, not to None.
+    assert zoho_field_cache["todoist_task_id_api_name"] == "Todoist_Task_ID"
+    zoho_field_cache.clear()
