@@ -28,7 +28,7 @@
 - [x] 5.3 Backfill the outage gap by enqueuing the ordinary `sync_task` job for the Zoho tasks created during the outage that have no `sync_state` row, and verify each gains a `sync_state` row and an external counterpart
 - [x] 5.4 Restart `zoho-sync-web` and then `zoho-sync-worker` with both delete paths armed as before, and verify the worker container exists and is running, that `docker logs` shows no `ZohoAuthError` at startup, and that the health endpoint reports healthy
 - [x] 5.5 Run `./scripts/run_live_e2e.sh` on the VPS and verify it exits 0 with all seven direction tests passed
-- [ ] 5.6 Verify the deployed checkout is at the merged commit and that `grep -rn "zoho-todoist-sync" README.md` shows only the intended remaining identifiers
+- [x] 5.6 Verify the deployed checkout is at the merged commit and that `grep -rn "zoho-todoist-sync" README.md` shows only the intended remaining identifiers
 
 ## Workflow follow-up
 
