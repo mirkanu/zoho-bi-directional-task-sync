@@ -223,6 +223,43 @@ async def test_unreadable_active_state_does_not_report_absent():
         await client.fetch_with_state("N-LIVE")
 
 
+@pytest.mark.asyncio
+async def test_a_transport_failure_is_not_reported_as_absent():
+    """A slow Nirvana answering with a timeout is "cannot read", not "gone".
+
+    Found live 2026-12-16 19:00: a raw httpx ReadTimeout escaped the state
+    read and aborted the whole orphan sweep mid-cycle."""
+    import httpx
+
+    client = NirvanaClient(pat="p")
+
+    async def boom(**kwargs):
+        raise httpx.ReadTimeout("too slow")
+
+    client.get_tasks_paginated = AsyncMock(side_effect=boom)
+
+    with pytest.raises(ProviderStateUnavailable):
+        await client.fetch_with_state("N-LIVE")
+    with pytest.raises(ProviderStateUnavailable):
+        await client.list_tasks_with_state()
+
+
+@pytest.mark.asyncio
+async def test_a_todoist_transport_failure_is_not_reported_as_absent():
+    """Same rule on the Todoist side: cannot read is never gone."""
+    import httpx
+
+    client = TodoistClient(api_token="t")
+
+    async def boom(external_id):
+        raise httpx.ReadTimeout("too slow")
+
+    client.fetch = AsyncMock(side_effect=boom)
+
+    with pytest.raises(ProviderStateUnavailable):
+        await client.fetch_with_state("T1")
+
+
 # ===========================================================================
 # Task 1.4 — the Todoist state read
 # ===========================================================================
@@ -576,7 +613,7 @@ async def test_orphan_sweep_skips_a_row_when_the_provider_state_is_unreadable(
     ctx["zoho_client"].get_task = AsyncMock(
         return_value={"data": [{"id": "Z1", "Owner": {"id": "test-user-id"}}]}
     )
-    ctx["nirvana_client"].fetch_with_state = AsyncMock(
+    ctx["nirvana_client"].list_tasks_with_state = AsyncMock(
         side_effect=ProviderStateUnavailable("nirvana unreachable")
     )
 

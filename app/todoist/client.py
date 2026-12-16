@@ -136,6 +136,13 @@ class TodoistClient:
             normalised = await self.fetch(external_id)
         except TodoistNotFoundError:
             return ProviderTask(ProviderState.ABSENT, None, None)
+        except Exception as exc:  # noqa: BLE001 - cannot read != gone
+            # A transport failure is "cannot read", not "the task is gone".
+            # Letting it escape aborted the whole sweep (observed live
+            # 2026-12-16 19:00 on the Nirvana side).
+            raise ProviderStateUnavailable(
+                f"Todoist task unreadable: {exc}"
+            ) from exc
         return ProviderTask(ProviderState.ACTIVE, normalised, None)
 
     async def list_tasks_with_state(self) -> list[ProviderTask]:

@@ -214,6 +214,14 @@ class NirvanaClient:
             raise ProviderStateUnavailable(
                 f"Nirvana active state unreadable: {exc}"
             ) from exc
+        except httpx.HTTPError as exc:
+            # A transport failure — a slow Nirvana answering with a timeout is
+            # the realistic one — is "cannot read", not "the task is gone".
+            # Letting it escape aborted the whole sweep (observed live
+            # 2026-12-16 19:00, ReadTimeout).
+            raise ProviderStateUnavailable(
+                f"Nirvana active state unreadable: {exc}"
+            ) from exc
 
         try:
             trashed = await self.get_tasks_paginated(
@@ -223,6 +231,10 @@ class NirvanaClient:
                 state="trash",
             )
         except (NirvanaRateLimitError, NirvanaAPIError) as exc:
+            raise ProviderStateUnavailable(
+                f"Nirvana trash state unreadable: {exc}"
+            ) from exc
+        except httpx.HTTPError as exc:
             raise ProviderStateUnavailable(
                 f"Nirvana trash state unreadable: {exc}"
             ) from exc

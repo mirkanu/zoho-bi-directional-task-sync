@@ -918,8 +918,17 @@ async def test_orphan_sweep_uses_correct_client_per_row_provider(complete_env, m
     ctx["todoist_client"].fetch_with_state = AsyncMock(
         return_value=ProviderTask(ProviderState.ACTIVE, _healthy_todoist_task("Z-TODOIST"))
     )
-    ctx["nirvana_client"].fetch_with_state = AsyncMock(
-        return_value=ProviderTask(ProviderState.ACTIVE, _healthy_todoist_task("Z-NIRVANA"))
+    # Nirvana rows are resolved against ONE listing per sweep (the two walks
+    # are too expensive per row — they made Nirvana time out on 2026-12-16),
+    # so the nirvana client is asked for the listing, not for a single task.
+    ctx["nirvana_client"].list_tasks_with_state = AsyncMock(
+        return_value=[
+            ProviderTask(
+                ProviderState.ACTIVE,
+                _healthy_todoist_task("Z-NIRVANA"),
+                {"id": "N1", "name": "nirvana row", "done": False},
+            )
+        ]
     )
     # If the bug were present, ctx["task_provider"] would be used for both
     # rows instead — assert it is NEVER called at all in orphan_sweep.
@@ -933,7 +942,7 @@ async def test_orphan_sweep_uses_correct_client_per_row_provider(complete_env, m
     await orphan_sweep(ctx)
 
     ctx["todoist_client"].fetch_with_state.assert_called_once_with("T1")
-    ctx["nirvana_client"].fetch_with_state.assert_called_once_with("N1")
+    ctx["nirvana_client"].list_tasks_with_state.assert_called_once()
     ctx["task_provider"].fetch.assert_not_called()
 
 

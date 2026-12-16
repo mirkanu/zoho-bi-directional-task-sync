@@ -700,6 +700,67 @@ async def orphan_sweep(ctx: dict) -> None:
 
     log.info("orphan_sweep_start")
 
+    # ONE state snapshot per provider per sweep.
+    #
+    # The per-row read does two walks per row (active + trash), which on a
+    # 25-row Nirvana sweep is ~50 API calls — enough to make Nirvana slow
+    # enough to time out (observed live 2026-12-16 19:00, httpx ReadTimeout,
+    # which aborted the whole sweep). The listing does the same two walks ONCE
+    # for the whole sweep, and every row is then resolved against that one
+    # consistent view.
+    state_snapshots: dict[str, dict[str, ProviderState] | None] = {}
+
+    async def _provider_state_for(row: Any) -> ProviderState | None:
+        """The provider state for one linked row, or None when it cannot be read.
+
+        None means "cannot read" and NEVER "the task is gone" — the caller
+        skips the row without counting a cycle.
+        """
+        provider = row.provider
+        client = _provider_client_for_row(ctx, provider)
+
+        if provider == "nirvana":
+            if provider not in state_snapshots:
+                try:
+                    listing = await client.list_tasks_with_state()
+                except ProviderStateUnavailable as exc:
+                    log.warning(
+                        "orphan_sweep_provider_state_unavailable",
+                        provider=provider,
+                        error=str(exc),
+                    )
+                    state_snapshots[provider] = None
+                else:
+                    state_snapshots[provider] = {
+                        str((task.raw or {}).get("id")): task.state
+                        for task in listing
+                    }
+            snapshot = state_snapshots[provider]
+            if snapshot is None:
+                return None
+            # A row whose task is in neither bucket is ABSENT — the positive
+            # observation the absence rule acts on.
+            return snapshot.get(row.external_task_id, ProviderState.ABSENT)
+
+        try:
+            provider_task = await client.fetch_with_state(row.external_task_id)
+        except ProviderStateUnavailable as exc:
+            log.warning(
+                "orphan_sweep_provider_state_unavailable",
+                external_task_id=row.external_task_id,
+                provider=provider,
+                error=str(exc),
+            )
+            return None
+        except (TodoistRateLimitError, TodoistAPIError, NirvanaRateLimitError, NirvanaAPIError) as exc:
+            log.warning(
+                "orphan_sweep_external_api_error",
+                external_task_id=row.external_task_id,
+                error=str(exc),
+            )
+            return None
+        return provider_task.state
+
     # Sync client token from global state (proactive_refresh_loop updates token_state only).
     zoho_client.access_token = token_state["access_token"]
 
@@ -811,31 +872,19 @@ async def orphan_sweep(ctx: dict) -> None:
             # in the state it is in, rather than reported as "not found" and
             # deleted on that basis (the 2026-12-16 defect).
             # ------------------------------------------------------------------
-            provider_client = _provider_client_for_row(ctx, state.provider)
-            try:
-                provider_task = await provider_client.fetch_with_state(
-                    state.external_task_id
-                )
-            except ProviderStateUnavailable as exc:
+            external_state = await _provider_state_for(state)
+            if external_state is None:
                 # The provider could not be read. That is NOT "the task is
                 # gone" — acting on it would delete live Zoho records. Skip
                 # the row without counting a cycle; the next sweep retries.
                 log.warning(
                     "orphan_sweep_provider_state_unavailable",
                     external_task_id=state.external_task_id,
-                    error=str(exc),
-                )
-                continue  # SKIP — do not count as 404; retry next sweep
-            except (TodoistRateLimitError, TodoistAPIError, NirvanaRateLimitError, NirvanaAPIError) as exc:
-                log.warning(
-                    "orphan_sweep_external_api_error",
-                    external_task_id=state.external_task_id,
-                    error=str(exc),
+                    provider=state.provider,
                 )
                 continue  # SKIP — do not count as 404; retry next sweep
 
-            external_state = provider_task.state
-            external_task = provider_task.normalised
+            external_task = None
             todoist_missing = external_state is ProviderState.ABSENT
 
             # ------------------------------------------------------------------
