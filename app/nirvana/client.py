@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 
 from app.core.logging import get_logger
+from app.providers.base import ProviderState, ProviderStateUnavailable, ProviderTask
 
 log = get_logger(__name__)
 
@@ -186,6 +187,128 @@ class NirvanaClient:
         raise NirvanaNotFoundError(
             f"404 Not Found — task {external_id} not found among Zoho-tagged tasks"
         )
+
+    # ------------------------------------------------------------------
+    # State-aware reads (task-state-mirroring, 2026-12-16)
+    #
+    # `fetch()` above walks ONLY the default state, so a task Nirvana holds
+    # in trash — completed (done=True) or merely trashed — is reported as
+    # not found. That is the defect the state read fixes: it walks the trash
+    # bucket too, so "completed", "trashed" and "absent" are three
+    # distinguishable observations instead of one.
+    # ------------------------------------------------------------------
+
+    async def _state_maps(self) -> tuple[dict[str, dict], dict[str, dict]]:
+        """(active-by-id, trashed-by-id) for the Zoho-tagged tasks.
+
+        Raises ProviderStateUnavailable when either bucket cannot be read:
+        an unreadable bucket must never be reported as "the task is gone".
+        """
+        try:
+            active = await self.get_tasks_paginated(
+                page_size=self.FETCH_PAGE_SIZE,
+                max_pages=self.MAX_FETCH_PAGES,
+                tags=["Zoho"],
+            )
+        except (NirvanaRateLimitError, NirvanaAPIError) as exc:
+            raise ProviderStateUnavailable(
+                f"Nirvana active state unreadable: {exc}"
+            ) from exc
+
+        try:
+            trashed = await self.get_tasks_paginated(
+                page_size=self.FETCH_PAGE_SIZE,
+                max_pages=self.MAX_FETCH_PAGES,
+                tags=["Zoho"],
+                state="trash",
+            )
+        except (NirvanaRateLimitError, NirvanaAPIError) as exc:
+            raise ProviderStateUnavailable(
+                f"Nirvana trash state unreadable: {exc}"
+            ) from exc
+
+        return (
+            {str(t.get("id")): t for t in active},
+            {str(t.get("id")): t for t in trashed},
+        )
+
+    @staticmethod
+    def _state_of(raw: dict, in_trash: bool) -> ProviderState:
+        """Classify one raw task.
+
+        `done` decides completion, wherever the task happens to sit: a task
+        the user completed stays VISIBLE in the default bucket with
+        done=True (confirmed live 2026-12-16 — the E2E's completed task was
+        still in the default walk), and Nirvana moves it into the trash
+        bucket later. So:
+
+            done=True                     -> COMPLETED  (in any bucket)
+            done=False, in the trash      -> TRASHED
+            done=False, in the default    -> ACTIVE
+
+        Completion outranks trash: a task that was finished and then thrown
+        away is finished work, not a deletion.
+        """
+        if raw.get("done"):
+            return ProviderState.COMPLETED
+        if in_trash:
+            return ProviderState.TRASHED
+        return ProviderState.ACTIVE
+
+    async def fetch_with_state(self, external_id: str) -> ProviderTask:
+        """Fetch one task by id, reporting whether it is active, completed,
+        trashed or absent."""
+        from app.nirvana.normalise import nirvana_task_to_normalised
+
+        active, trashed = await self._state_maps()
+        key = str(external_id)
+
+        raw = active.get(key)
+        if raw is not None:
+            return ProviderTask(
+                self._state_of(raw, in_trash=False),
+                nirvana_task_to_normalised(raw),
+                raw,
+            )
+
+        raw = trashed.get(key)
+        if raw is not None:
+            return ProviderTask(
+                self._state_of(raw, in_trash=True),
+                nirvana_task_to_normalised(raw),
+                raw,
+            )
+
+        return ProviderTask(ProviderState.ABSENT, None, None)
+
+    async def list_tasks_with_state(self) -> list[ProviderTask]:
+        """Every Zoho-tagged task, each carrying the state it was observed in.
+
+        The active bucket comes first, then the trash-only tasks — the same
+        order the poll sweep has always processed them in."""
+        from app.nirvana.normalise import nirvana_task_to_normalised
+
+        active, trashed = await self._state_maps()
+
+        tasks = [
+            ProviderTask(
+                self._state_of(raw, in_trash=False),
+                nirvana_task_to_normalised(raw),
+                raw,
+            )
+            for raw in active.values()
+        ]
+        for key, raw in trashed.items():
+            if key in active:
+                continue
+            tasks.append(
+                ProviderTask(
+                    self._state_of(raw, in_trash=True),
+                    nirvana_task_to_normalised(raw),
+                    raw,
+                )
+            )
+        return tasks
 
     async def create(self, normalised: Any, zoho_task_id: str, description: str | None = None) -> str:
         # description becomes the Nirvana task's `note` field (2026-07-28

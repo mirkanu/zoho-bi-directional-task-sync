@@ -19,11 +19,20 @@ class SyncState(Base):
     last_synced_at   = Column(DateTime(timezone=True), nullable=False)
     zoho_last_seen   = Column(DateTime(timezone=True), nullable=True)
     orphan_check_count = Column(Integer, nullable=False, default=0)
+    # The last provider state observed for this pair (task-state-mirroring).
+    # 'absent' is NOT written: an absent observation keeps the previous value,
+    # so "was completed, then removed" stays distinguishable from "never
+    # seen again".
+    external_state   = Column(String(16), nullable=False, server_default="active")
     created_at       = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
 
     __table_args__ = (
         Index("idx_sync_state_external_task_id", "external_task_id"),
         CheckConstraint("provider IN ('todoist', 'nirvana')", name="ck_sync_state_provider"),
+        CheckConstraint(
+            "external_state IN ('active', 'completed', 'trashed')",
+            name="ck_sync_state_external_state",
+        ),
     )
 
 

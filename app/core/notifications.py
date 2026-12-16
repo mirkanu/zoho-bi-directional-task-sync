@@ -330,6 +330,11 @@ def _render_cycle_summary_body(channel: str, rows: list[str]) -> str:
     html.escape'd BEFORE any link is appended — the link is built from the
     captured numeric id only, never from the surrounding user text. A row
     whose id does not parse renders as plain escaped text.
+
+    A deletion renders as its own BLOCK: the operator reads these as the
+    record of what was removed, so the line keeps its full detail (subject,
+    due date, priority, status, both ids and the reason) and is set apart
+    from the routine lines around it.
     """
     shown = rows[:CYCLE_SUMMARY_MAX_ROWS]
     overflow = len(rows) - len(shown)
@@ -345,7 +350,15 @@ def _render_cycle_summary_body(channel: str, rows: list[str]) -> str:
                     f' &nbsp;<a href="{escape(url)}" '
                     f'style="color:#2b6cb0">Open in Zoho &rarr;</a>'
                 )
-        items.append(f"<li>{safe}</li>")
+        if row.startswith("deleted "):
+            items.append(
+                '<li style="margin-bottom:10px;padding:8px 10px;'
+                'background:#fff5f5;border-left:3px solid #c53030">'
+                "<strong>Zoho task deleted</strong><br>"
+                f"{safe}</li>"
+            )
+        else:
+            items.append(f"<li>{safe}</li>")
 
     body = "\n".join(items)
     if overflow > 0:

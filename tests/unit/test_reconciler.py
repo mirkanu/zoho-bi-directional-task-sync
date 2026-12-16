@@ -3,6 +3,58 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 
 
+
+# ---------------------------------------------------------------------------
+# Provider state helpers (task-state-mirroring, 2026-12-16)
+#
+# The provider now reports a STATE with every task, so the sweeps' tests
+# build ProviderTask objects instead of raw dicts. `_tasks` is the shape the
+# Nirvana client itself produces: the active bucket first, then the trash
+# bucket, where a done=True task is COMPLETED and a done=False task is
+# TRASHED (Nirvana keeps completed tasks in the trash bucket).
+# ---------------------------------------------------------------------------
+
+from app.nirvana.normalise import nirvana_task_to_normalised
+from app.providers.base import ProviderState, ProviderTask
+
+
+def _pt(raw, state=ProviderState.ACTIVE):
+    """One provider task, as the Nirvana client would report it."""
+    if state is ProviderState.ABSENT:
+        return ProviderTask(ProviderState.ABSENT, None, None)
+    return ProviderTask(state, nirvana_task_to_normalised(raw), raw)
+
+
+def _tasks(active_raws=(), trashed_raws=()):
+    """The provider listing: active tasks, then trash-only tasks.
+
+    `done=True` makes a task COMPLETED wherever it sits — Nirvana keeps a
+    completed task visible in the default bucket until it is trashed.
+    """
+    return [
+        _pt(raw, ProviderState.COMPLETED if raw.get("done") else ProviderState.ACTIVE)
+        for raw in active_raws
+    ] + [
+        _pt(
+            raw,
+            ProviderState.COMPLETED if raw.get("done") else ProviderState.TRASHED,
+        )
+        for raw in trashed_raws
+    ]
+
+
+
+async def _listing_from_walk(fake_walk):
+    """The provider listing a fake walk would produce.
+
+    The walk is called twice — once for the active bucket, once for the
+    trash bucket — exactly as the Nirvana client does, and the two listings
+    are combined into one state-carrying list."""
+    active = await fake_walk(state=None, tags=["Zoho"])
+    trashed = await fake_walk(state="trash", tags=["Zoho"])
+    return _tasks(active, trashed)
+
+
 def _make_reconciler_ctx():
     """Build a minimal arq ctx dict for reconcile_sweep (cron, no job_try)."""
     mock_redis = AsyncMock()
@@ -503,7 +555,7 @@ def _common_orphan_patches(monkeypatch):
     mock_delete_zoho = AsyncMock()
     mock_cycle_summary = AsyncMock()
     mock_upsert = AsyncMock()
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     # Was: monkeypatch.setattr("app.worker.reconciler.send_deletion_notification", ...)
     # — that symbol has zero call sites in reconciler.py, so the patch
     # intercepted nothing and every assertion against it was vacuous.
@@ -634,8 +686,8 @@ async def test_orphan_todoist_missing(complete_env, monkeypatch):
         return_value=_healthy_zoho_response("Z1", "test-user-id")
     )
     # Todoist is missing
-    ctx["todoist_client"].fetch = AsyncMock(
-        side_effect=TodoistNotFoundError("not found")
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
     )
     mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
@@ -863,8 +915,12 @@ async def test_orphan_sweep_uses_correct_client_per_row_provider(complete_env, m
     ctx["zoho_client"].get_task = AsyncMock(
         side_effect=lambda zoho_id: _healthy_zoho_response(zoho_id)
     )
-    ctx["todoist_client"].fetch = AsyncMock(return_value=_healthy_todoist_task("Z-TODOIST"))
-    ctx["nirvana_client"].fetch = AsyncMock(return_value=_healthy_todoist_task("Z-NIRVANA"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ACTIVE, _healthy_todoist_task("Z-TODOIST"))
+    )
+    ctx["nirvana_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ACTIVE, _healthy_todoist_task("Z-NIRVANA"))
+    )
     # If the bug were present, ctx["task_provider"] would be used for both
     # rows instead — assert it is NEVER called at all in orphan_sweep.
     ctx["task_provider"].fetch = AsyncMock(side_effect=AssertionError(
@@ -876,8 +932,8 @@ async def test_orphan_sweep_uses_correct_client_per_row_provider(complete_env, m
 
     await orphan_sweep(ctx)
 
-    ctx["todoist_client"].fetch.assert_called_once_with("T1")
-    ctx["nirvana_client"].fetch.assert_called_once_with("N1")
+    ctx["todoist_client"].fetch_with_state.assert_called_once_with("T1")
+    ctx["nirvana_client"].fetch_with_state.assert_called_once_with("N1")
     ctx["task_provider"].fetch.assert_not_called()
 
 
@@ -901,7 +957,9 @@ async def test_orphan_sweep_nirvana_row_missing_deletes_via_nirvana_client(compl
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-NIRVANA"))
-    ctx["nirvana_client"].fetch = AsyncMock(side_effect=NirvanaNotFoundError("not found"))
+    ctx["nirvana_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
     ctx["nirvana_client"].delete = AsyncMock()
 
     mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
@@ -1014,9 +1072,11 @@ async def test_nirvana_poll_sweep_enqueues_on_hash_mismatch(complete_env, monkey
 
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
         {"id": "N1", "name": "Buy milk", "duedate": "2026-05-01", "state": "next", "starred": False, "completed": None},
-    ])
+    
+]))
 
     state = MagicMock()
     state.zoho_task_id = "Z1"
@@ -1053,9 +1113,11 @@ async def test_nirvana_poll_sweep_unmatched_task_skipped(complete_env, monkeypat
 
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
         {"id": "N-native", "name": "Native nirvana task", "duedate": None, "state": "next", "starred": False, "completed": None},
-    ])
+    
+]))
 
     factory, sess = _mock_session_factory_with_state(None)
     ctx["session_factory"] = factory
@@ -1086,10 +1148,12 @@ async def test_nirvana_poll_sweep_cap_hit_warning(complete_env, monkeypatch):
     cap = NIRVANA_POLL_PAGE_SIZE * NIRVANA_POLL_MAX_PAGES
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": cap})
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
         {"id": f"N{i}", "name": f"Task {i}", "duedate": None, "state": "next", "starred": False, "completed": None}
         for i in range(cap)
-    ])
+    
+]))
 
     factory, sess = _mock_session_factory_with_state(None)
     ctx["session_factory"] = factory
@@ -1119,7 +1183,9 @@ async def test_nirvana_poll_sweep_last_run_updated(complete_env, monkeypatch):
 
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[])
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
+]))
 
     factory, sess = _mock_session_factory_with_state(None)
     ctx["session_factory"] = factory
@@ -1161,24 +1227,21 @@ async def test_sync_origin_policy_poll_scope_is_zoho_tagged_only(complete_env, m
     (BLOCKER-3). That walk must ALSO keep the tags=["Zoho"] filter — see
     test_nirvana_poll_sweep_second_walk_targets_zoho_tagged_trash. This test
     still asserts the DEFAULT walk is the original policy boundary."""
-    from app.worker.reconciler import nirvana_poll_sweep
+    from app.nirvana.client import NirvanaClient
+    from app.providers.base import ProviderState
 
-    ctx = _make_nirvana_ctx()
-    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+    client = NirvanaClient(pat="test-pat")
     seen_kwargs_calls: list[dict] = []
 
     async def capture(**kwargs):
         seen_kwargs_calls.append(dict(kwargs))
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=capture)
+    client.get_tasks_paginated = AsyncMock(side_effect=capture)
 
-    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
-    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
-    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
+    tasks = await client.list_tasks_with_state()
 
-    await nirvana_poll_sweep(ctx)
-
+    assert tasks == []
     assert seen_kwargs_calls, "expected get_tasks_paginated to be called at least once"
     default_walk = seen_kwargs_calls[0]
     assert default_walk.get("tags") == ["Zoho"], (
@@ -1189,6 +1252,9 @@ async def test_sync_origin_policy_poll_scope_is_zoho_tagged_only(complete_env, m
         "the DEFAULT walk must not be scoped to a state filter; trash is a "
         "separate walk (Plan 10-02/10-03), never a narrowing of this one"
     )
+    # Every task the listing reports is one the provider reported as
+    # Zoho-tagged — the policy boundary has not moved.
+    assert all(t.state is ProviderState.ACTIVE for t in tasks)
 
 
 @pytest.mark.asyncio
@@ -1203,10 +1269,12 @@ async def test_sync_origin_policy_unlinked_nirvana_task_never_creates_zoho_task(
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
     # Hand-made Nirvana task the user tagged "Zoho" manually. No sync_state row exists.
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
         {"id": "N-HANDMADE", "name": "Nirvana-only planning note",
          "due": None, "done": False, "created": "2026-10-01T09:00:00.000Z"},
-    ])
+    
+]))
 
     factory, sess = _mock_session_factory_with_state(None)  # no sync_state row
     ctx["session_factory"] = factory
@@ -1216,7 +1284,7 @@ async def test_sync_origin_policy_unlinked_nirvana_task_never_creates_zoho_task(
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
 
     await nirvana_poll_sweep(ctx)
 
@@ -1277,13 +1345,14 @@ async def test_sync_origin_policy_untagged_nirvana_task_is_invisible_to_poll(com
 
 @pytest.mark.asyncio
 async def test_nirvana_poll_sweep_second_walk_targets_zoho_tagged_trash(complete_env, monkeypatch):
-    """Completed Nirvana tasks leave the default walk; the poll must run a
-    SECOND walk scoped to tags=["Zoho"], state="trash" or it can never see a
-    completion (RESEARCH.md BLOCKER-3)."""
-    from app.worker.reconciler import nirvana_poll_sweep
+    """Completed Nirvana tasks leave the default walk; the state read must
+    run a SECOND walk scoped to tags=["Zoho"], state="trash" or it can never
+    see a completion (RESEARCH.md BLOCKER-3). The walk now lives in the
+    client, so that is where the policy filter is asserted."""
+    from app.nirvana.client import NirvanaClient
+    from app.providers.base import ProviderState
 
-    ctx = _make_nirvana_ctx()
-    ctx["task_provider"].get_task_counts = AsyncMock(return_value={})
+    client = NirvanaClient(pat="test-pat")
     calls: list[dict] = []
 
     async def fake_walk(**kwargs):
@@ -1292,34 +1361,21 @@ async def test_nirvana_poll_sweep_second_walk_targets_zoho_tagged_trash(complete
             return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    client.get_tasks_paginated = AsyncMock(side_effect=fake_walk)
 
-    state = MagicMock()
-    state.zoho_task_id = "Z-DONE"
-    state.last_hash = "stale_hash"
-    factory, sess = _mock_session_factory_with_state(state)
-    ctx["session_factory"] = factory
-    ctx["zoho_client"].get_task = AsyncMock(
-        return_value={"data": [{"id": "Z-DONE", "Subject": "Finished",
-                                "Status": "In Progress", "Owner": {"id": "test-user-id"}}]}
-    )
-
-    mock_enqueue = AsyncMock(return_value=MagicMock())
-    monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
-    monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
-    monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
-
-    await nirvana_poll_sweep(ctx)
+    tasks = await client.list_tasks_with_state()
 
     trash_calls = [c for c in calls if c.get("state") == "trash"]
     assert len(trash_calls) == 1, f"expected exactly one trash walk, got {calls!r}"
     assert trash_calls[0]["tags"] == ["Zoho"], (
         "the trash walk must keep the sync-origin policy filter"
     )
-    mock_enqueue.assert_called_once()
-    assert mock_enqueue.call_args.args[1] == "Z-DONE"
-    assert mock_enqueue.call_args.kwargs.get("source") == "nirvana_poll"
+    assert len(tasks) == 1
+    assert tasks[0].state is ProviderState.COMPLETED, (
+        "a trashed task with done=True is COMPLETED, not TRASHED — Nirvana "
+        "keeps completed tasks in the trash bucket"
+    )
+    assert tasks[0].raw["id"] == "N-DONE"
 
 
 @pytest.mark.asyncio
@@ -1339,7 +1395,9 @@ async def test_nirvana_poll_sweep_skips_completion_when_zoho_already_terminal(co
             return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     # State hash deliberately stale so the naive comparison would enqueue.
     state = MagicMock()
@@ -1382,7 +1440,9 @@ async def test_nirvana_poll_sweep_completion_guard_survives_priority_placeholder
             return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     state = MagicMock()
     state.zoho_task_id = "Z-DONE"
@@ -1423,7 +1483,9 @@ async def test_nirvana_poll_sweep_guard_failure_does_not_swallow_divergence(comp
             return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     state = MagicMock()
     state.zoho_task_id = "Z-DONE"
@@ -1433,15 +1495,20 @@ async def test_nirvana_poll_sweep_guard_failure_does_not_swallow_divergence(comp
     ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoAPIError("zoho down"))
 
     mock_enqueue = AsyncMock(return_value=MagicMock())
+    mock_complete_zoho = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
+    monkeypatch.setattr("app.worker.mirror.complete_zoho_task", mock_complete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
 
     await nirvana_poll_sweep(ctx)
 
-    mock_enqueue.assert_called_once()
-    assert mock_enqueue.call_args.args[1] == "Z-DONE"
+    # The Zoho probe failed, so the mirror cannot tell whether the task is
+    # already Completed. It stands down rather than guessing: no write, no
+    # enqueue, and the row keeps its 'completed' state for the next cycle.
+    mock_enqueue.assert_not_called()
+    mock_complete_zoho.assert_not_called()
 
 
 # ===========================================================================
@@ -1466,7 +1533,9 @@ async def test_orphan_sweep_emits_one_cycle_summary_for_many_deletes(complete_en
     ctx["zoho_client"].get_task = AsyncMock(
         side_effect=lambda zid: _healthy_zoho_response(zid)
     )
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("gone"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
 
     _common_orphan_patches(monkeypatch)
 
@@ -1476,6 +1545,7 @@ async def test_orphan_sweep_emits_one_cycle_summary_for_many_deletes(complete_en
     # The summary must be called EXACTLY once even though 5 deletes fired —
     # and every one of the five is notable, so the severity filter keeps all
     # of them (a filter that dropped real deletions would defeat the purpose).
+    from app.worker import mirror as _mirror
     from app.worker import reconciler as _recon
     mock_cycle_summary_obj = _recon.send_cycle_summary
     assert mock_cycle_summary_obj.await_count == 1
@@ -1499,14 +1569,17 @@ async def test_orphan_sweep_passes_notify_false_to_zoho_delete(complete_env, mon
     ctx = _make_reconciler_ctx()
     ctx["session_factory"] = factory
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z1"))
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("gone"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
 
     _common_orphan_patches(monkeypatch)
 
     await orphan_sweep(ctx)
 
+    from app.worker import mirror as _mirror
     from app.worker import reconciler as _recon
-    mock_delete_zoho = _recon.delete_zoho_task
+    mock_delete_zoho = _mirror.delete_zoho_task
     assert mock_delete_zoho.call_args.kwargs.get("notify") is False
 
 
@@ -1525,6 +1598,7 @@ async def test_orphan_sweep_stays_silent_on_empty_cycle(complete_env, monkeypatc
 
     await orphan_sweep(ctx)
 
+    from app.worker import mirror as _mirror
     from app.worker import reconciler as _recon
     mock_cycle_summary = _recon.send_cycle_summary
     mock_cycle_summary.assert_awaited_once()
@@ -1553,16 +1627,17 @@ async def test_orphan_sweep_emits_summary_even_when_loop_raises(complete_env, mo
         calls["n"] += 1
         if calls["n"] == 3:
             raise boom
-        raise TodoistNotFoundError("missing")
+        return _pt({}, ProviderState.ABSENT)
 
     ctx["zoho_client"].get_task = AsyncMock(side_effect=lambda zid: _healthy_zoho_response(zid))
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=flaky_fetch)
+    ctx["todoist_client"].fetch_with_state = AsyncMock(side_effect=flaky_fetch)
 
     _common_orphan_patches(monkeypatch)
 
     with pytest.raises(RuntimeError):
         await orphan_sweep(ctx)
 
+    from app.worker import mirror as _mirror
     from app.worker import reconciler as _recon
     mock_cycle_summary = _recon.send_cycle_summary
     mock_cycle_summary.assert_awaited_once()
@@ -1598,7 +1673,9 @@ async def test_nirvana_poll_sweep_trash_deletes_linked_zoho_task(complete_env, m
             return [{"id": "N-GONE", "name": "Deleted by hand", "due": None, "done": False}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     state = MagicMock()
     state.zoho_task_id = "Z-GONE"
@@ -1615,7 +1692,7 @@ async def test_nirvana_poll_sweep_trash_deletes_linked_zoho_task(complete_env, m
     mock_enqueue = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
 
@@ -1629,7 +1706,7 @@ async def test_nirvana_poll_sweep_trash_deletes_linked_zoho_task(complete_env, m
     added = [c.args[0] for c in sess.add.call_args_list]
     trash_events = [o for o in added if hasattr(o, "action") and o.action == "trash"]
     assert len(trash_events) == 1, f"expected a SyncEvent(action='trash'), got {added!r}"
-    assert trash_events[0].source == "nirvana_trash"
+    assert trash_events[0].source == "nirvana_poll"
 
 
 @pytest.mark.asyncio
@@ -1647,7 +1724,9 @@ async def test_nirvana_poll_sweep_done_and_trashed_routes_to_status_not_delete(c
             return [{"id": "N-DONE", "name": "Finished", "due": None, "done": True}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     state = MagicMock()
     state.zoho_task_id = "Z-DONE"
@@ -1663,18 +1742,23 @@ async def test_nirvana_poll_sweep_done_and_trashed_routes_to_status_not_delete(c
     )
 
     mock_delete_zoho = AsyncMock()
+    mock_complete_zoho = AsyncMock()
     mock_enqueue = AsyncMock(return_value=MagicMock())
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.complete_zoho_task", mock_complete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
 
     await nirvana_poll_sweep(ctx)
 
+    # A completed Nirvana task is FINISHED work: the Zoho task is marked
+    # Completed, never deleted.
     mock_delete_zoho.assert_not_called()
-    mock_enqueue.assert_called_once()
-    assert mock_enqueue.call_args.args[1] == "Z-DONE"
+    mock_complete_zoho.assert_called_once()
+    assert mock_complete_zoho.call_args.args[0] == "Z-DONE"
+    mock_enqueue.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1693,7 +1777,9 @@ async def test_nirvana_poll_sweep_trashed_unlinked_task_stays_isolated(complete_
                      "due": None, "done": False}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     factory, sess = _mock_session_factory_with_state(None)  # no sync_state row
     ctx["session_factory"] = factory
@@ -1701,7 +1787,7 @@ async def test_nirvana_poll_sweep_trashed_unlinked_task_stays_isolated(complete_
     mock_delete_zoho = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
 
@@ -1733,7 +1819,9 @@ async def test_nirvana_poll_sweep_respects_trash_delete_kill_switch(complete_env
             return [{"id": "N-GONE", "name": "Deleted by hand", "due": None, "done": False}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     state = MagicMock()
     state.zoho_task_id = "Z-GONE"
@@ -1748,7 +1836,7 @@ async def test_nirvana_poll_sweep_respects_trash_delete_kill_switch(complete_env
     mock_delete_zoho = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: settings)
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
 
@@ -1788,7 +1876,9 @@ async def test_orphan_sweep_skips_row_already_processed_by_poll(complete_env, mo
         ctx = _make_reconciler_ctx()
         ctx["session_factory"] = factory
         ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-N"))
-        ctx["nirvana_client"].fetch = AsyncMock(side_effect=NirvanaNotFoundError("gone"))
+        ctx["nirvana_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
         return ctx, sess
 
     # --- positive control: no stamp -> the orphan path DOES delete ---
@@ -1828,7 +1918,9 @@ async def test_orphan_guard_fails_open_when_redis_unavailable(complete_env, monk
     ctx = _make_reconciler_ctx()
     ctx["session_factory"] = factory
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-N"))
-    ctx["nirvana_client"].fetch = AsyncMock(side_effect=NirvanaNotFoundError("gone"))
+    ctx["nirvana_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
 
     async def redis_down(*args, **kwargs):
         raise ConnectionError("redis is gone")
@@ -1870,7 +1962,9 @@ async def test_nirvana_poll_sweep_emits_one_summary_for_many_decisions(complete_
             {"id": "N1", "name": "Task 1", "due": None, "done": False},
         ]
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     def _state_for(nirvana_id):
         state = MagicMock()
@@ -1968,7 +2062,7 @@ async def test_nirvana_poll_sweep_emits_one_summary_for_many_decisions(complete_
     mock_summary = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", mock_enqueue)
     monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", mock_summary)
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
@@ -2002,7 +2096,9 @@ async def test_nirvana_poll_sweep_silent_when_nothing_changed(complete_env, monk
             return []
         return [{"id": "N1", "name": "Buy milk", "due": None, "done": False}]
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     norm = NormalisedTask(title="Buy milk", due_date=None, priority=1, is_completed=False)
     state = MagicMock()
@@ -2046,7 +2142,9 @@ async def test_nirvana_poll_sweep_one_bad_task_does_not_abort_the_walk(complete_
             {"id": "N-good", "name": "Fine", "due": None, "done": False},
         ]
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     # session.execute raises on every call -> _process_nirvana_task raises
     # -> _process_one converts to an ERROR event per task. The sweep must
@@ -2096,7 +2194,9 @@ async def test_nirvana_poll_sweep_trash_delete_suppresses_per_row_email(complete
             return [{"id": "N-GONE", "name": "Trashed", "due": None, "done": False}]
         return []
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     state = MagicMock()
     state.zoho_task_id = "Z-GONE"
@@ -2114,7 +2214,7 @@ async def test_nirvana_poll_sweep_trash_delete_suppresses_per_row_email(complete
     mock_delete_zoho = AsyncMock()
     monkeypatch.setattr("app.worker.reconciler.get_settings", lambda: _FakeSettings("nirvana"))
     monkeypatch.setattr("app.worker.reconciler.token_state", {"access_token": "fake-token"})
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     monkeypatch.setattr("app.worker.reconciler.enqueue_sync", AsyncMock(return_value=MagicMock()))
     monkeypatch.setattr("app.worker.reconciler.send_cycle_summary", AsyncMock())
     monkeypatch.setattr("app.worker.reconciler.upsert_kv", AsyncMock())
@@ -2161,7 +2261,9 @@ async def test_nirvana_poll_sweep_routine_only_cycle_emails_nothing(complete_env
             {"id": "N1", "name": "Task 1", "due": None, "done": False},
         ]
 
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(side_effect=fake_walk)
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(
+        return_value=await _listing_from_walk(fake_walk)
+    )
 
     def _state_for(nirvana_id):
         state = MagicMock()
@@ -2254,12 +2356,15 @@ async def test_orphan_sweep_first_cycle_only_cycle_emails_nothing(complete_env, 
         side_effect=lambda zid: _healthy_zoho_response(zid)
     )
     # External side missing -> "missing" detected -> first cycle, not orphan.
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("gone"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
 
     _common_orphan_patches(monkeypatch)
 
     # CONTROL: spy on notable_events so we can prove the PRE-FILTER list was
     # non-empty. Wrapping rather than replacing keeps the real policy in play.
+    from app.worker import mirror as _mirror
     from app.worker import reconciler as _recon
 
     pre_filter = []
@@ -2361,7 +2466,9 @@ async def test_orphan_reassignment_does_not_delete_a_zoho_task_the_user_lost(
     ctx["zoho_client"].get_task = AsyncMock(
         return_value={"data": [{"id": "Z1", "Owner": {"id": "other-user"}}]}
     )
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
     mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
     await orphan_sweep(ctx)
 
@@ -2428,7 +2535,9 @@ async def test_orphan_completed_zoho_task_is_unlinked_not_deleted(
             }]
         }
     )
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
     mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
     await orphan_sweep(ctx)
 
@@ -2461,7 +2570,9 @@ async def test_orphan_completed_zoho_task_sends_no_email(
             }]
         }
     )
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
     _, _, mock_summary, _ = _common_orphan_patches(monkeypatch)
     await orphan_sweep(ctx)
 
@@ -2495,7 +2606,9 @@ async def test_orphan_open_zoho_task_still_deleted_when_external_missing(
             }]
         }
     )
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError())
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=_pt({}, ProviderState.ABSENT)
+    )
     mock_delete_todoist, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
     await orphan_sweep(ctx)
 
@@ -2528,10 +2641,12 @@ async def test_nirvana_poll_sweep_stands_down_when_zoho_task_is_missing(
 
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
         {"id": "N1", "name": "Buy milk", "duedate": "2026-05-01",
          "state": "next", "starred": False, "completed": None},
-    ])
+    
+]))
 
     state = MagicMock()
     state.zoho_task_id = "Z1"
@@ -2573,10 +2688,12 @@ async def test_nirvana_poll_sweep_transient_zoho_error_still_enqueues(
 
     ctx = _make_nirvana_ctx()
     ctx["task_provider"].get_task_counts = AsyncMock(return_value={"next": 1})
-    ctx["task_provider"].get_tasks_paginated = AsyncMock(return_value=[
+    ctx["task_provider"].list_tasks_with_state = AsyncMock(return_value=_tasks([
+
         {"id": "N1", "name": "Buy milk", "duedate": "2026-05-01",
          "state": "next", "starred": False, "completed": None},
-    ])
+    
+]))
 
     state = MagicMock()
     state.zoho_task_id = "Z1"

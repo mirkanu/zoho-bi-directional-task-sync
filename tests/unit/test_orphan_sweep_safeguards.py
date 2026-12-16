@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from app.providers.base import ProviderState, ProviderTask
+
 
 # ---------------------------------------------------------------------------
 # Helpers duplicated from test_reconciler.py so this file stays self-contained
@@ -83,7 +85,7 @@ def _common_orphan_patches(monkeypatch):
     mock_delete_zoho = AsyncMock()
     mock_cycle_summary = AsyncMock()
     mock_upsert = AsyncMock()
-    monkeypatch.setattr("app.worker.reconciler.delete_zoho_task", mock_delete_zoho)
+    monkeypatch.setattr("app.worker.mirror.delete_zoho_task", mock_delete_zoho)
     # Was: monkeypatch.setattr("app.worker.reconciler.send_deletion_notification", ...)
     # — that symbol has zero call sites in reconciler.py, so the patch
     # intercepted nothing and every assertion against it was vacuous.
@@ -130,8 +132,8 @@ async def test_orphan_sweep_kill_switch_short_circuits(fresh_settings, monkeypat
 
     # Sweep never touched Zoho, never touched external clients.
     ctx["zoho_client"].get_task.assert_not_called()
-    ctx["todoist_client"].fetch.assert_not_called()
-    ctx["nirvana_client"].fetch.assert_not_called()
+    ctx["todoist_client"].fetch_with_state.assert_not_called()
+    ctx["nirvana_client"].fetch_with_state.assert_not_called()
     # No deletes.
     mock_delete_todoist.assert_not_called()
     mock_delete_zoho.assert_not_called()
@@ -191,7 +193,9 @@ async def test_orphan_sweep_mixed_provider_three_cycles_to_delete(fresh_settings
 
     # Third consecutive missing detection: nirvana missing, zoho healthy.
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-MIX"))
-    ctx["nirvana_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["nirvana_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     ctx["nirvana_client"].delete = AsyncMock()
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
@@ -222,7 +226,9 @@ async def test_orphan_sweep_mixed_provider_count_one_does_not_delete(fresh_setti
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z-MIX"))
-    ctx["nirvana_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["nirvana_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
     await orphan_sweep(ctx)
@@ -250,7 +256,9 @@ async def test_orphan_sweep_matched_provider_two_cycles_to_delete(fresh_settings
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z1"))
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     ctx["todoist_client"].delete = AsyncMock()
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
@@ -289,7 +297,9 @@ async def test_orphan_sweep_zoho_auth_error_skips_row(fresh_settings, monkeypatc
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(side_effect=ZohoAuthError("401 Unauthorized"))
-    ctx["todoist_client"].fetch = AsyncMock(return_value=_healthy_todoist_task())
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ACTIVE, _healthy_todoist_task())
+    )
     ctx["todoist_client"].delete = AsyncMock()
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
@@ -297,7 +307,7 @@ async def test_orphan_sweep_zoho_auth_error_skips_row(fresh_settings, monkeypatc
     await orphan_sweep(ctx)
 
     # The external check must never even be reached for a skipped row.
-    ctx["todoist_client"].fetch.assert_not_awaited()
+    ctx["todoist_client"].fetch_with_state.assert_not_awaited()
 
     # No deletion, and critically: the counter was NOT advanced. Two
     # consecutive 401s must never add up to a confirmed orphan.
@@ -334,7 +344,9 @@ async def test_orphan_sweep_zoho_auth_error_does_not_stop_later_rows(fresh_setti
         return _healthy_zoho_response(zid)
 
     ctx["zoho_client"].get_task = AsyncMock(side_effect=_get_task)
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     ctx["todoist_client"].delete = AsyncMock()
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
@@ -372,7 +384,9 @@ async def test_orphan_sweep_first_cycle_threshold_alert_emitted(fresh_settings, 
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z1"))
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
     await orphan_sweep(ctx)
@@ -408,7 +422,9 @@ async def test_orphan_sweep_first_cycle_threshold_disabled(fresh_settings, monke
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z1"))
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
     await orphan_sweep(ctx)
@@ -438,7 +454,9 @@ async def test_orphan_sweep_first_cycle_below_threshold_no_alert(fresh_settings,
     ctx["session_factory"] = factory
 
     ctx["zoho_client"].get_task = AsyncMock(return_value=_healthy_zoho_response("Z1"))
-    ctx["todoist_client"].fetch = AsyncMock(side_effect=TodoistNotFoundError("not found"))
+    ctx["todoist_client"].fetch_with_state = AsyncMock(
+        return_value=ProviderTask(ProviderState.ABSENT, None, None)
+    )
     _, mock_delete_zoho, _, _ = _common_orphan_patches(monkeypatch)
 
     await orphan_sweep(ctx)

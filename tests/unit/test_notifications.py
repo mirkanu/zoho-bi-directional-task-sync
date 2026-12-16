@@ -330,10 +330,15 @@ async def test_empty_exception_message_never_reaches_email(complete_env, _clear_
         new_callable=AsyncMock,
         side_effect=ValueError(),
     ):
+        from app.providers.base import ProviderState, ProviderTask
+        from app.nirvana.normalise import nirvana_task_to_normalised
+
+        raw = {"id": "N1", "name": "Some task", "due": None, "done": False}
         events = await _process_one(
-            {"id": "N1", "name": "Some task", "due": None, "done": False},
+            ProviderTask(
+                ProviderState.ACTIVE, nirvana_task_to_normalised(raw), raw
+            ),
             ctx,
-            is_trashed=False,
         )
     assert len(events) == 1
     assert events[0].startswith('ERROR on Nirvana [ValueError] "Some task" (N1)')

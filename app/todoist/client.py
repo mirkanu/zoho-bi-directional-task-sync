@@ -16,6 +16,7 @@ from todoist_api_python.models import Task
 
 from app.core.logging import get_logger
 from app.core.normalise import NormalisedTask
+from app.providers.base import ProviderState, ProviderStateUnavailable, ProviderTask
 
 log = get_logger(__name__)
 
@@ -124,6 +125,27 @@ class TodoistClient:
 
         task = await self.fetch_todoist_task(external_id)
         return todoist_task_to_normalised(task)
+
+    async def fetch_with_state(self, external_id: str) -> ProviderTask:
+        """Todoist has no trash bucket: a task is either there or it is gone.
+
+        Todoist rows are legacy (the provider was cut over to Nirvana in
+        2026-07), but the sweep still resolves them with the same state
+        vocabulary so one decision table serves both providers."""
+        try:
+            normalised = await self.fetch(external_id)
+        except TodoistNotFoundError:
+            return ProviderTask(ProviderState.ABSENT, None, None)
+        return ProviderTask(ProviderState.ACTIVE, normalised, None)
+
+    async def list_tasks_with_state(self) -> list[ProviderTask]:
+        """Todoist cannot enumerate through this interface.
+
+        The poll sweep that needs an enumeration is Nirvana-only, so this
+        raises rather than pretending the provider answered."""
+        raise ProviderStateUnavailable(
+            "Todoist provider does not support enumerating tasks with state"
+        )
 
     async def create(
         self, normalised: "NormalisedTask", zoho_task_id: str, description: str | None = None

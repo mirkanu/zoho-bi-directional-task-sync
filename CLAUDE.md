@@ -123,6 +123,48 @@ A Zoho task already in a terminal status (`Completed`) whose Nirvana twin has va
 
 This is the same rule the trash walk already follows for a completed Nirvana task ("trash + done" routes to a terminal Status, never a delete). A task that is genuinely gone (204/404) still deletes its twin.
 
+## Nirvana task states are MIRRORED, not inferred (2026-12-16)
+
+Nirvana has **no separate "completed" bucket**. A task the user completes is
+moved into the **trash** bucket with `done=True` (verified live 2026-12-16:
+216 active tasks, none completed; 54 trashed tasks, 8 of them completed). The
+provider therefore reports one of four states, and the sync mirrors each one
+deliberately — it never infers "deleted" from "not in the active list":
+
+| Nirvana state | Zoho | Reported reason |
+|---|---|---|
+| active | field sync (unchanged) | — |
+| completed (trash + `done=True`) | `Status = <terminal status>` | not a deletion |
+| trashed (trash, not completed) | `DELETE` → **Recycle Bin** | "moved to trash" |
+| absent (in no bucket) | `DELETE` → **Recycle Bin** | "vanished" |
+
+The state is **read**, not guessed: `NirvanaClient.fetch_with_state()` and
+`list_tasks_with_state()` walk the default bucket **and** `state="trash"`.
+If either bucket cannot be read, the sweep raises `ProviderStateUnavailable`
+and **skips the cycle** — an unreadable provider is never "the task is gone"
+(that inference is what deleted Zoho task `741520000020169006` on 2026-12-16).
+
+The observed state is recorded per pair in `sync_state.external_state`
+(`active` | `completed` | `trashed`). An *absent* observation is never
+written, so "completed and later removed" stays distinguishable from "never
+seen again".
+
+Two protections survive, and both keep finished work:
+- a Zoho task that already carries the terminal status is **never deleted** —
+  it is the last record of the finished work;
+- a pair whose recorded state was `completed` is **unlinked and kept** when
+  the provider task later disappears.
+
+Zoho's `DELETE` is a soft delete: the record lands in Zoho's **Recycle Bin**
+and is recoverable. Restoring it by API needs
+`ZohoCRM.settings.recycle_bin.READ`, which is not granted (UI restore works).
+
+**Deletion reports** stay batched: **one email per cycle**, one block per
+deleted task, each block naming the subject, due date, priority, status, the
+Zoho id, the Nirvana id and the reason. A deletion is never suppressed or
+deduplicated — suppressing one would hide real data loss. The per-task email
+of 2026-10-20 (76 emails in five minutes) stays gone.
+
 ## The poll stands down when the Zoho counterpart is gone (2026-11-07)
 
 `nirvana_poll_sweep` must NOT enqueue or stamp a row whose Zoho task no longer exists — there is nothing to sync into, and direction 7 (Zoho deleted → Nirvana twin deleted) belongs to `orphan_sweep`'s two-cycle detector.

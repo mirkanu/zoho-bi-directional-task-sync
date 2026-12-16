@@ -12,7 +12,7 @@ def test_sync_state_columns_exist():
     assert cols == {
         "zoho_task_id", "external_task_id", "provider", "last_hash",
         "last_synced_at", "zoho_last_seen", "orphan_check_count",
-        "created_at",
+        "external_state", "created_at",
     }
 
 

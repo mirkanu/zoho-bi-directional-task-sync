@@ -293,6 +293,32 @@ async def fetch_sync_state_nirvana_id(session_factory, zoho_id: str) -> str | No
         return result.scalar_one_or_none()
 
 
+async def sync_state_external_state(session_factory, zoho_id: str) -> str | None:
+    """The provider state recorded for a linked pair, or None if there is no row."""
+    async with session_factory() as session:
+        result = await session.execute(
+            select(SyncState.external_state).where(
+                SyncState.zoho_task_id == zoho_id,
+            )
+        )
+        return result.scalar_one_or_none()
+
+
+def _deletion_report(zoho_task_id: str) -> str | None:
+    """The captured email text that reports a deletion of this Zoho task.
+
+    The report is a cycle summary: ONE email per cycle, one block per
+    deleted task (task-state-mirroring). The search is for the task's id
+    anywhere in the body, so it finds the block regardless of where in the
+    cycle summary it landed.
+    """
+    for params in CAPTURED_EMAILS:
+        body = str(params.get("html") or "")
+        if zoho_task_id in body:
+            return body
+    return None
+
+
 async def nirvana_fetch_title(nirvana: NirvanaClient, nid: str, expected: str | None = None) -> str | None:
     """Return Nirvana task title. If `expected` is set, return None until equal."""
     try:
@@ -615,6 +641,17 @@ async def run_e2e() -> int:
         )
         print(f"  OK — Zoho Status = {status_in_zoho!r} (from ZOHO_TERMINAL_STATUSES)")
 
+        # The state the provider reported is recorded on the pair
+        # (task-state-mirroring). A completed Nirvana task must be recorded
+        # as 'completed' — that record is what tells a later sweep that this
+        # task was finished, rather than never seen again.
+        recorded = await sync_state_external_state(sf, d5_zoho_id)
+        assert recorded == "completed", (
+            f"sync_state.external_state for {d5_zoho_id} is {recorded!r}, expected "
+            "'completed' — the poll must record the provider state it observed"
+        )
+        print("  OK — sync_state.external_state = 'completed'")
+
         # Regression guard for the "trash must not delete completed work" rule:
         # the D1 pair's Nirvana task is done AND trashed by now, so every poll
         # run sees it. If the trash branch regressed to an unconditional delete,
@@ -677,6 +714,26 @@ async def run_e2e() -> int:
                 await asyncio.sleep(2)
             assert last is None, f"Zoho {d6_zoho_id} still present after Nirvana was trashed"
             print(f"  OK — Zoho {d6_zoho_id} deleted after Nirvana {d6_nirvana_id} was trashed")
+
+            # The deletion report must name the task in full: one block per
+            # deleted task, carrying the Zoho id, the Nirvana id, the reason
+            # and the task's own fields. The operator reads this email to
+            # decide whether a deletion was right (task-state-mirroring).
+            report = _deletion_report(d6_zoho_id)
+            assert report is not None, (
+                f"no deletion report named Zoho {d6_zoho_id}. Captured emails: "
+                f"{[e.get('subject') for e in CAPTURED_EMAILS]!r}"
+            )
+            assert d6_nirvana_id in report, (
+                f"the deletion report must name the Nirvana id: {report!r}"
+            )
+            assert "moved to trash" in report, (
+                f"the deletion report must state the reason: {report!r}"
+            )
+            assert "due=" in report and "priority=" in report and "status=" in report, (
+                f"the deletion report must carry the full task detail: {report!r}"
+            )
+            print("  OK — the deletion report names the task in full")
 
         # =====================================================================
         # DIRECTION 7: Zoho DELETE -> Nirvana DELETE.
