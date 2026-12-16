@@ -17,6 +17,7 @@ active, completed, trashed and absent.
 
 A task the provider marks completed SHALL be observed as completed wherever
 it sits; a trashed task that is not completed SHALL be observed as trashed.
+
 #### Scenario: A completed task is still listed as active
 - **WHEN** a linked provider task is completed and the provider still lists
   it in its default state
