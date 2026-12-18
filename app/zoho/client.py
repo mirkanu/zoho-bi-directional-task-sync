@@ -117,6 +117,15 @@ class ZohoClient:
         Zoho with the token it holds — the failure mode that no database read
         can detect. Read-only: a plain GET, no write parameters, no mutation.
 
+        Two Zoho quirks are handled here:
+        * GET /Tasks requires a `fields` parameter (400 REQUIRED_PARAM_MISSING
+          without it).
+        * GET /Tasks ignores `limit` and returns 200 records by default; the
+          page size is `per_page`.
+
+        Only the `id` field is requested, so the probe never pulls task
+        subjects across the wire.
+
         A 204 means "no records" and is a successful answer, not a failure.
         Raises ZohoAuthError/ZohoScopeError/ZohoRateLimitError/ZohoAPIError
         on a non-2xx answer.
@@ -124,12 +133,12 @@ class ZohoClient:
         async with httpx.AsyncClient() as client:
             resp = await client.get(
                 f"{self.base_url}/Tasks",
-                params={"limit": limit},
+                params={"fields": "id", "per_page": limit},
                 headers=self._headers(),
             )
         if resp.status_code == 204:
             return []
-        body = self._handle(resp, f"GET /Tasks?limit={limit}")
+        body = self._handle(resp, f"GET /Tasks?per_page={limit}")
         if isinstance(body, dict):
             return body.get("data", [])
         return []

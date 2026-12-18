@@ -421,3 +421,39 @@ async def test_resolve_field_metadata_logs_no_warning_when_available(httpx_mock,
     await client.resolve_field_metadata("Tasks")
     captured = capsys.readouterr()
     assert "zoho_field_metadata_unavailable" not in captured.out
+
+# --- fetch_task_sample: the status page's read-only liveness probe ---------
+
+async def test_fetch_task_sample_success(httpx_mock):
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/Tasks?fields=id&per_page=1",
+        json={"data": [{"id": "741520000020300004"}]},
+    )
+    client = ZohoClient(access_token="test-token")
+    result = await client.fetch_task_sample()
+    assert result == [{"id": "741520000020300004"}]
+
+async def test_fetch_task_sample_is_a_read_only_get(httpx_mock):
+    """The probe must never write, and must not pull task subjects."""
+    httpx_mock.add_response(
+        url=f"{ZOHO_BASE}/Tasks?fields=id&per_page=1",
+        json={"data": []},
+    )
+    client = ZohoClient(access_token="test-token")
+    await client.fetch_task_sample()
+    request = httpx_mock.get_request()
+    assert request.method == "GET"
+    assert "fields=id" in str(request.url)
+    assert "Subject" not in str(request.url)
+
+async def test_fetch_task_sample_treats_204_as_empty(httpx_mock):
+    httpx_mock.add_response(url=f"{ZOHO_BASE}/Tasks?fields=id&per_page=1", status_code=204)
+    client = ZohoClient(access_token="test-token")
+    assert await client.fetch_task_sample() == []
+
+async def test_fetch_task_sample_raises_on_error(httpx_mock):
+    httpx_mock.add_response(url=f"{ZOHO_BASE}/Tasks?fields=id&per_page=1", status_code=400,
+                            json={"code": "REQUIRED_PARAM_MISSING"})
+    client = ZohoClient(access_token="test-token")
+    with pytest.raises(ZohoAPIError):
+        await client.fetch_task_sample()
