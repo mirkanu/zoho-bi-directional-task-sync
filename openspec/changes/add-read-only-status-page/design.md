@@ -97,6 +97,10 @@ Every timestamp is emitted as a `<time>` element carrying the instant, and the p
 **D17 — The error counter counts the service, not the tests.**
 The 24-hour error counter counted every failure in the audit log, including the ones the live E2E drove on purpose, so it read "5 errors" on a service that had never failed. The counter now excludes failures inside a recorded test window and states how many it excluded. The raw rows are still in the feed, marked "(test run)".
 
+**D18 — The probe uses the shared token, not the container's private copy.**
+The web and the worker share one OAuth client, and Zoho invalidates the previous token when a new one is issued. Whichever container refreshed last holds the live token; the other's private copy is dead until its next refresh — up to 50 minutes. The web container's copy was therefore usually stale, and the probe reported a broken service while the sync was running fine. The probe now asks with the token published in `kv_store`, which is the token the sync actually uses. The question the page answers is "can the service still talk to Zoho?", and the shared token is the honest answer to it.
+*Alternative considered:* giving each container its own OAuth client — rejected; a second client in the Zoho console is an operational thing the page cannot own, and the shared token already answers the question correctly.
+
 ## Risks / Trade-offs
 
 - **A Zoho probe per page load costs an API call** → one `GET` with `limit=1` per load, read-only, and the page is a handful of views a day. The probe is rate-limited by the page's own refresh interval.

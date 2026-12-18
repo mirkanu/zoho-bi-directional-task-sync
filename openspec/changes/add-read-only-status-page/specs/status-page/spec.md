@@ -51,7 +51,7 @@ The page SHALL render every instant in the timezone and locale of the browser re
 - **THEN** the new timestamps are rendered in the reader's timezone as well
 
 ### Requirement: Live Zoho probe
-The system SHALL verify that the Zoho API answers by issuing a single read-only request for at most one task record, and SHALL treat a failure of that request as a failed health check rather than as an absence of tasks.
+The system SHALL verify that the Zoho API answers by issuing a single read-only request for at most one task record, using the access token the service is currently using, and SHALL treat a failure of that request as a failed health check rather than as an absence of tasks.
 
 #### Scenario: Zoho answers
 - **WHEN** the probe is issued and Zoho responds successfully
@@ -64,6 +64,10 @@ The system SHALL verify that the Zoho API answers by issuing a single read-only 
 #### Scenario: The probe never deletes or modifies
 - **WHEN** the probe runs
 - **THEN** it issues only a read request and changes no Zoho record
+
+#### Scenario: The probe uses the token the sync uses
+- **WHEN** the web and the worker hold different access tokens
+- **THEN** the probe asks with the token the service is currently using, so a stale copy in one container is not reported as a broken service
 
 ### Requirement: Activity and counter readouts
 The page SHALL report the time of the most recent sync and the source that produced it, the time of the most recent poll sweep and the most recent orphan sweep, the number of linked task pairs, the number of syncs, errors and suppressed echoes in the last 24 hours, and the current queue depth. A background activity that has not run within its expected window SHALL be reported as stale.

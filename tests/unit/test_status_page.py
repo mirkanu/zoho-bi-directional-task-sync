@@ -382,6 +382,26 @@ class TestProbe:
         await probe_zoho()
         assert len(calls) == 1
 
+    async def test_probe_uses_the_shared_token_when_one_is_available(self, monkeypatch):
+        """The probe must ask with the token the sync actually uses."""
+        from app.zoho import state
+
+        state.token_state.clear()
+        monkeypatch.setattr(
+            "app.zoho.token_manager.load_shared_token",
+            AsyncMock(return_value="shared-token"),
+        )
+        captured = {}
+
+        async def _capture(self, limit=1):
+            captured["token"] = self.access_token
+            return [{"id": "1"}]
+
+        monkeypatch.setattr("app.status.probe.ZohoClient.fetch_task_sample", _capture)
+        result = await probe_zoho(session_factory=MagicMock())
+        assert result.state == PROBE_OK
+        assert captured["token"] == "shared-token"
+
     async def test_probe_unknown_without_a_token(self, monkeypatch):
         from app.zoho import state
 

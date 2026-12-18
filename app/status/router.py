@@ -118,7 +118,7 @@ async def build_snapshot(request: Request) -> dict:
     except Exception as exc:
         log.warning("status_last_sync_unreadable", error=str(exc))
 
-    probe = await probe_zoho()
+    probe = await probe_zoho(session_factory)
 
     checks = [
         Check(
