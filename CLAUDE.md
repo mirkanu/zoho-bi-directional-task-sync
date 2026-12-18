@@ -45,11 +45,20 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
   - `LIVE` — database, queue backend, worker heartbeat (the sweep stamps in `kv_store`), queue depth, no failed sync in the last hour, and a read-only Zoho probe all pass.
   - `DEGRADED` — one of those failed.
   - `DOWN` — the database or the queue backend is unreachable. The page still renders.
-- **The Zoho probe** is one `GET /crm/v8/Tasks?fields=id&per_page=1` — a single record, no task subjects. It is the only check that can see a broken token, which no database read can detect. Zoho rejects the request without a `fields` parameter and ignores `limit` (the page size is `per_page`). The result is cached for 60 seconds, so an open tab does not hammer Zoho.
+- **The Zoho probe** is one `GET /crm/v8/Tasks?fields=id&per_page=1` — a single record, no task subjects. It is the only check that can see a broken token, which no database read can detect. Zoho rejects the request without a `fields` parameter and ignores `limit` (the page size is `per_page`). The result is cached for 60 seconds, so an open tab does not hammer Zoho. **It uses the token published in `kv_store`** — see the token section below for why the container's own copy is not enough.
 - **It answers only on the status hostname.** The tunnel sends both hostnames to the same container, so the routes check the request's `Host` and return 404 on anything but `status.gsdlabs.dev` (loopback is allowed for on-box checks). Without that, the page would be readable without authentication on the public webhook hostname.
 - **It shows no task subjects.** `sync_events` holds ids, hashes and reasons; titles would need extra API calls per row.
-- **After a live E2E run the page reads `DEGRADED` for an hour.** The E2E deliberately drives a 404 and records a `failed` sync event; the "no failures in the last hour" check sees it. It is a test artefact, not a fault.
+- **A live E2E run does not degrade the page.** The test deliberately drives a 404 and records a `failed` event. The E2E records the window it ran in (`kv_store` key `test_run_last_window`), and the page excludes failures inside that window from the verdict — they are still counted, and marked `(test run)` in the change feed.
 - `/health` is unchanged and still public on `zoho.gsdlabs.dev`; the status page does not replace it.
+
+## The two containers share one Zoho token
+
+The web and the worker use the **same OAuth client and refresh token**, and **Zoho invalidates the previous access token when a new one is issued**. So the two containers keep each other's token alive-but-dead:
+
+- whichever container refreshed last holds the live token;
+- the other container's private copy answers **401** until its next refresh — up to 50 minutes later.
+
+That is harmless for the sync (the worker does all the Zoho work and refreshes itself on a 401), but it means **the web container's in-memory token is usually stale**. Anything that asks "can we still talk to Zoho?" from the web container must use the token published in `kv_store` (`zoho_access_token`), which is the one the sync is actually using. The status page's Zoho probe does exactly that.
 
 ## Live E2E Test
 
