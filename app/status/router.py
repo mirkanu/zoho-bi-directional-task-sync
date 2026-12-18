@@ -95,11 +95,11 @@ async def build_snapshot(request: Request) -> dict:
     test_window = None
     db_error = None
     try:
+        test_window = await status_data.read_test_window(session_factory)
         feed = await status_data.read_feed(session_factory)
-        counters = await status_data.read_counters(session_factory)
+        counters = await status_data.read_counters(session_factory, test_window)
         activity = await status_data.read_activity(session_factory)
         failures = await status_data.read_failures_last_hour(session_factory)
-        test_window = await status_data.read_test_window(session_factory)
     except Exception as exc:
         db_error = error_detail(exc)
         log.warning("status_database_unreachable", error=str(exc))
@@ -173,6 +173,7 @@ async def build_snapshot(request: Request) -> dict:
         "errors_24h": counters.errors_24h,
         "echoes_suppressed_24h": counters.echoes_suppressed_24h,
         "queue_depth": queue_depth,
+        "test_errors_24h": counters.test_errors_24h,
     }
 
     kills = kill_switches_from_settings(settings).as_dict()

@@ -113,7 +113,7 @@ def patched(monkeypatch):
     async def _read_feed(factory, limit=status_data.FEED_LIMIT):
         return state["feed"]
 
-    async def _read_counters(factory):
+    async def _read_counters(factory, test_window=None):
         return state["counters"]
 
     async def _read_activity(factory):
@@ -142,6 +142,11 @@ def patched(monkeypatch):
     monkeypatch.setattr(status_data, "read_test_window", _read_test_window)
     monkeypatch.setattr(status_data, "read_queue_depth", _read_queue_depth)
     monkeypatch.setattr("app.status.router.probe_zoho", _probe)
+
+    # The probe result is cached in the process; every test starts clean.
+    import app.status.probe as probe_module
+
+    probe_module._cache = None
     return state
 
 

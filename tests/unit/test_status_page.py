@@ -146,12 +146,25 @@ class TestDataLayer:
         assert "Call the bank" not in feed[0].reason
 
     async def test_read_counters_reads_four_values(self):
-        factory = _make_session_factory(scalars=[10, 2, 3, 82])
+        now = datetime.now(timezone.utc)
+        failures = [now - timedelta(minutes=5), now - timedelta(minutes=9)]
+        factory = _make_session_factory(scalars=[10, failures, 3, 82])
         counters = await status_data.read_counters(factory)
         assert counters.syncs_24h == 10
         assert counters.errors_24h == 2
         assert counters.echoes_suppressed_24h == 3
         assert counters.linked_pairs == 82
+        assert counters.test_errors_24h == 0
+
+    async def test_test_driven_failures_are_not_counted_as_errors(self):
+        """A test run's failures are counted apart, not as service errors."""
+        now = datetime.now(timezone.utc)
+        window = (now - timedelta(minutes=10), now - timedelta(minutes=5))
+        failures = [now - timedelta(minutes=7), now - timedelta(minutes=1)]
+        factory = _make_session_factory(scalars=[10, failures, 3, 82])
+        counters = await status_data.read_counters(factory, window)
+        assert counters.errors_24h == 1
+        assert counters.test_errors_24h == 1
 
     async def test_read_activity_parses_stamps(self):
         stamp = datetime.now(timezone.utc).isoformat()
