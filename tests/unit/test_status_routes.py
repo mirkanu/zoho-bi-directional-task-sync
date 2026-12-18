@@ -213,6 +213,16 @@ class TestStatusRoutes:
         assert "/status.json" in html
         assert "30000" in html
 
+    def test_the_bare_hostname_redirects_to_the_page(self, patched):
+        client = _client()
+        resp = client.get("/", follow_redirects=False)
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "/status"
+
+    def test_the_bare_hostname_is_refused_on_the_webhook_hostname(self, patched):
+        client = TestClient(_make_app(), base_url="http://zoho.gsdlabs.dev")
+        assert client.get("/", follow_redirects=False).status_code == 404
+
     def test_the_page_is_refused_on_the_webhook_hostname(self, patched):
         """The container also serves the public webhook host — no page there."""
         client = TestClient(_make_app(), base_url="http://zoho.gsdlabs.dev")
