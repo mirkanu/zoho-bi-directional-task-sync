@@ -235,9 +235,34 @@ class TestVerdict:
         assert "backlog" in queue_check(51).detail
 
     def test_failures_check_flags_recent_failures(self):
-        assert failures_check(0).ok is True
-        assert failures_check(2).ok is False
-        assert "2 failed" in failures_check(2).detail
+        now = datetime.now(timezone.utc)
+        failures = [now - timedelta(minutes=5), now - timedelta(minutes=9)]
+        check = failures_check(failures)
+        assert check.ok is False
+        assert "2 failed" in check.detail
+
+    def test_failures_check_passes_when_there_are_none(self):
+        assert failures_check([]).ok is True
+
+    def test_failures_inside_a_test_window_do_not_degrade_the_service(self):
+        """The live E2E drives failures on purpose — they are not a fault."""
+        from app.status.testmarker import mark_test_run
+
+        now = datetime.now(timezone.utc)
+        window = (now - timedelta(minutes=5), now - timedelta(minutes=1))
+        failures = [now - timedelta(minutes=3)]
+        check = failures_check(failures, window)
+        assert check.ok is True
+        assert "test run" in check.detail
+
+    def test_a_real_failure_next_to_a_test_run_still_degrades(self):
+        now = datetime.now(timezone.utc)
+        window = (now - timedelta(minutes=5), now - timedelta(minutes=1))
+        failures = [now - timedelta(minutes=3), now - timedelta(minutes=30)]
+        check = failures_check(failures, window)
+        assert check.ok is False
+        assert "1 failed" in check.detail
+        assert "test run" in check.detail
 
 
 # ---------------------------------------------------------------------------

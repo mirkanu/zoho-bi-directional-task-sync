@@ -55,6 +55,17 @@ def render_checks(checks: list[dict]) -> str:
     return "".join(rows)
 
 
+def _time_tag(iso: str | None, fallback: str = "", short: bool = False) -> str:
+    """A <time> element carrying the instant, for the browser to localise."""
+    if not iso:
+        return f'<span class="when">{escape(fallback or "never")}</span>'
+    fmt = ' data-fmt="short"' if short else ""
+    return (
+        f'<time datetime="{escape(iso)}" data-ts="{escape(iso)}"{fmt}>'
+        f"{escape(fallback or iso)}</time>"
+    )
+
+
 def render_activity(activity: dict) -> str:
     """The background activity cards, stale ones marked."""
     cards = []
@@ -74,7 +85,7 @@ def render_activity(activity: dict) -> str:
             "</div>".format(
                 state=state,
                 label=escape(label),
-                when=escape(str(entry.get("at_display") or "never")),
+                when=_time_tag(entry.get("at"), entry.get("at_display") or "never"),
                 age=escape(str(entry.get("age") or "never")),
                 suffix=" (stale)" if stale else "",
             )
@@ -103,19 +114,26 @@ def render_counters(counters: dict) -> str:
 
 
 def render_kill_switches(kills: dict) -> str:
-    """The operational switches, labelled by what they do."""
+    """The operational switches, labelled by what they do.
+
+    These are states, not alarms: "armed" is the normal state of a live
+    deletion path, so it is rendered in the ordinary text colour. A switch
+    that is off is quieter, not louder.
+    """
     rows = []
-    for label, value in (
-        ("Zoho deletion paths", kills.get("deletes")),
-        ("Orphan sweep", "disarmed" if kills.get("orphan_sweep_disarmed") else "armed"),
-        ("Trash delete", "disarmed" if kills.get("trash_delete_disarmed") else "armed"),
-        ("Email notifications", kills.get("notifications")),
+    for label, value, tone in (
+        ("Zoho deletion paths", kills.get("deletes"), "calm"),
+        ("Orphan sweep", "disarmed" if kills.get("orphan_sweep_disarmed") else "armed",
+         "quiet" if kills.get("orphan_sweep_disarmed") else "calm"),
+        ("Trash delete", "disarmed" if kills.get("trash_delete_disarmed") else "armed",
+         "quiet" if kills.get("trash_delete_disarmed") else "calm"),
+        ("Email notifications", kills.get("notifications"),
+         "quiet" if kills.get("notifications") == "muted" else "calm"),
     ):
-        warn = str(value) in ("armed", "partly armed", "muted")
         rows.append(
             '<div class="switch {cls}"><span class="switch-label">{label}</span>'
             '<span class="switch-value">{value}</span></div>'.format(
-                cls="warn" if warn else "calm",
+                cls=tone,
                 label=escape(str(label)),
                 value=escape(str(value)),
             )
@@ -132,7 +150,7 @@ def render_last_sync(last_sync: dict | None) -> str:
         '<div class="card"><div class="card-label">Last sync</div>'
         '<div class="card-value">{when}</div>'
         '<div class="card-sub">via {source}</div></div>'.format(
-            when=escape(str(last_sync.get("at_display") or last_sync.get("at") or "")),
+            when=_time_tag(last_sync.get("at"), last_sync.get("at_display") or ""),
             source=escape(str(last_sync.get("source") or "")),
         )
     )
@@ -157,7 +175,7 @@ def render_feed(feed: list[dict]) -> str:
             '<td class="id">{zid}</td>'
             "<td>{reason}</td>"
             "</tr>".format(
-                at=escape(str(entry.get("at_display") or "")),
+                at=_time_tag(entry.get("at"), entry.get("at_display") or "", short=True),
                 action=escape(str(entry.get("action") or "")),
                 source=escape(str(entry.get("source") or "")),
                 zid=escape(str(entry.get("zoho_task_id") or "")),
@@ -174,6 +192,7 @@ def render_page(snapshot: dict) -> str:
         "VERDICT": escape(str(snapshot.get("verdict", "UNKNOWN"))),
         "VERDICT_CLASS": escape(str(VERDICT_CLASS.get(snapshot.get("verdict", ""), "degraded"))),
         "GENERATED_AT": escape(str(snapshot.get("generated_at_display", ""))),
+        "GENERATED_AT_ISO": escape(str(snapshot.get("generated_at", ""))),
         "FAILING": escape(str(snapshot.get("failing_summary", ""))),
         # The fragments below are already escaped where they were built.
         "CHECKS": html.get("checks", ""),

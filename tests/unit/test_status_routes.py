@@ -45,6 +45,15 @@ def _client(app=None):
     return TestClient(app or _make_app(), base_url=STATUS_BASE_URL)
 
 
+def _async_value(value):
+    """A coroutine function returning a fixed value."""
+
+    async def _inner(*args, **kwargs):
+        return value
+
+    return _inner
+
+
 def _session_factory_with(rows=None, scalars=None):
     sess = AsyncMock()
     queue = list(scalars or [])
@@ -115,10 +124,13 @@ def patched(monkeypatch):
         )
 
     async def _read_failures(factory):
-        return 0
+        return []
 
     async def _read_queue_depth(redis):
         return 0
+
+    async def _read_test_window(factory):
+        return None
 
     async def _probe():
         return ProbeResult(state["probe"], "reachable" if state["probe"] == PROBE_OK else "boom")
@@ -127,6 +139,7 @@ def patched(monkeypatch):
     monkeypatch.setattr(status_data, "read_counters", _read_counters)
     monkeypatch.setattr(status_data, "read_activity", _read_activity)
     monkeypatch.setattr(status_data, "read_failures_last_hour", _read_failures)
+    monkeypatch.setattr(status_data, "read_test_window", _read_test_window)
     monkeypatch.setattr(status_data, "read_queue_depth", _read_queue_depth)
     monkeypatch.setattr("app.status.router.probe_zoho", _probe)
     return state
@@ -212,6 +225,50 @@ class TestStatusRoutes:
         html = client.get("/status").text
         assert "/status.json" in html
         assert "30000" in html
+
+    def test_times_are_marked_for_the_browser_to_localise(self, patched):
+        """The server sends the instant; the browser renders it in local time."""
+        patched["feed"] = [
+            status_data.ChangeEntry(
+                action="sync",
+                source="worker",
+                zoho_task_id="741520000020169006",
+                reason="zoho_to_external",
+                created_at=datetime.now(timezone.utc),
+            )
+        ]
+        client = _client()
+        html = client.get("/status").text
+        assert "data-ts=" in html
+        assert "datetime=" in html
+        assert "Intl.DateTimeFormat" in html
+
+    def test_a_test_induced_failure_is_marked_in_the_feed(self, patched, monkeypatch):
+        now = datetime.now(timezone.utc)
+        window = (now - timedelta(minutes=5), now - timedelta(minutes=1))
+        patched["feed"] = [
+            status_data.ChangeEntry(
+                action="failed",
+                source="worker",
+                zoho_task_id="741520000020169006",
+                reason="204 Not Found",
+                created_at=now - timedelta(minutes=2),
+            )
+        ]
+        monkeypatch.setattr(
+            status_data, "read_test_window", _async_value(window)
+        )
+        client = _client()
+        payload = client.get("/status.json").json()
+        assert "test run" in payload["feed"][0]["reason"]
+        # And the verdict is not degraded by it.
+        assert payload["verdict"] == "LIVE"
+
+    def test_the_switches_are_not_rendered_as_warnings(self, patched):
+        client = _client()
+        html = client.get("/status").text
+        assert "switch warn" not in html
+        assert "partly armed" in html
 
     def test_the_bare_hostname_redirects_to_the_page(self, patched):
         client = _client()

@@ -34,6 +34,7 @@ from app.core.logging import configure_logging, get_logger
 from app.db.models import SyncState
 from app.nirvana.client import NirvanaClient
 from app.providers.base import get_provider
+from app.status.testmarker import KV_TEST_RUN_KEY, mark_test_run
 from app.zoho.client import ZOHO_EU_BASE_URL
 from app.zoho.state import zoho_field_cache
 from app.zoho.token_manager import (
@@ -448,6 +449,16 @@ async def run_e2e() -> int:
 
     engine = create_async_engine(s.database_url, pool_pre_ping=True)
     sf = async_sessionmaker(engine, expire_on_commit=False)
+
+    # Record the window this run occupies. The test deliberately drives
+    # failures (a deleted task, a 404, a trash cascade); the status page
+    # excludes failures inside this window from its verdict, so a test run
+    # does not read as a broken service.
+    test_started_at = datetime.now(timezone.utc).isoformat()
+    try:
+        await mark_test_run(sf, test_started_at)
+    except Exception as exc:
+        print(f"  could not record the test window: {exc}")
     async with sf() as session:
         stored, exp = await load_token_from_kv(session)
     now = datetime.now(timezone.utc)
@@ -852,6 +863,14 @@ async def run_e2e() -> int:
         return 1
     finally:
         print("\n=== CLEANUP ===")
+
+        # 0. Close the test window FIRST, so a failure the worker records
+        #    while the cleanup deletes the test's tasks is still attributed
+        #    to this run rather than to the service.
+        try:
+            await close_test_run(sf, test_started_at)
+        except Exception as exc:
+            print(f"  could not close the test window: {exc}")
 
         # 1. External tasks first — a live counterpart with no sync_state row
         #    is exactly the shape orphan_sweep looks for.

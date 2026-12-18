@@ -62,9 +62,10 @@
   .switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; }
   .switch { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .8rem 1rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
   .switch-label { color: var(--muted); font-size: .82rem; }
-  .switch-value { font-weight: 650; font-size: .9rem; }
-  .switch.warn .switch-value { color: #e3b341; }
-  .switch.calm .switch-value { color: #56d364; }
+  .switch-value { font-weight: 600; font-size: .9rem; }
+  .switch.calm .switch-value { color: var(--text); }
+  .switch.quiet .switch-value { color: var(--muted); }
+  .when, time { font-variant-numeric: tabular-nums; }
   table { width: 100%; border-collapse: collapse; font-size: .88rem; }
   th { text-align: left; color: var(--muted); font-weight: 600; font-size: .75rem; text-transform: uppercase; letter-spacing: .07em; padding: .5rem .75rem; border-bottom: 1px solid var(--line); }
   td { padding: .45rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
@@ -84,7 +85,7 @@
   <header>
     <h1>Zoho &harr; Nirvana sync</h1>
     <span id="verdict" class="verdict {{VERDICT_CLASS}}">{{VERDICT}}</span>
-    <span class="sub">checked <span id="generated_at">{{GENERATED_AT}}</span></span>
+    <span class="sub">checked <time id="generated_at" data-ts="{{GENERATED_AT_ISO}}">{{GENERATED_AT}}</time> <span id="tz_label"></span></span>
   </header>
   <p id="failing" class="failing">{{FAILING}}</p>
 
@@ -121,6 +122,30 @@
   </footer>
 </div>
 <script>
+// Times are rendered in the browser's own timezone and locale. The server
+// sends the instant; the browser decides how it reads.
+function formatTime(iso, short) {
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const opts = short
+    ? { dateStyle: 'short', timeStyle: 'short' }
+    : { dateStyle: 'medium', timeStyle: 'short' };
+  return new Intl.DateTimeFormat(undefined, opts).format(d);
+}
+
+function localiseTimes() {
+  document.querySelectorAll('[data-ts]').forEach(function (el) {
+    const iso = el.getAttribute('data-ts');
+    if (!iso) return;
+    el.textContent = formatTime(iso, el.getAttribute('data-fmt') === 'short');
+  });
+  const tz = document.getElementById('tz_label');
+  if (tz) {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (zone) tz.textContent = '(' + zone + ')';
+  }
+}
+
 async function refresh() {
   try {
     const resp = await fetch('/status.json', { cache: 'no-store' });
@@ -129,16 +154,19 @@ async function refresh() {
     const verdict = document.getElementById('verdict');
     verdict.textContent = data.verdict;
     verdict.className = 'verdict ' + (data.verdict === 'LIVE' ? 'live' : data.verdict === 'DOWN' ? 'down' : 'degraded');
-    document.getElementById('generated_at').textContent = data.generated_at_display;
+    document.getElementById('generated_at').setAttribute('data-ts', data.generated_at);
     document.getElementById('failing').textContent = data.failing_summary ? 'failing: ' + data.failing_summary : '';
     for (const key of Object.keys(data.html || {})) {
       const el = document.getElementById(key);
       if (el) el.innerHTML = data.html[key];
     }
+    localiseTimes();
   } catch (err) {
     /* keep the last good render */
   }
 }
+
+localiseTimes();
 setInterval(refresh, 30000);
 </script>
 </body>
