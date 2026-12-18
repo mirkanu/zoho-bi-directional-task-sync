@@ -32,7 +32,7 @@
 
 - [x] 6.1 Add the tunnel ingress rule for `status.gsdlabs.dev` to `http://localhost:3003` on the `gsdlabs-production` tunnel, leaving the `zoho.gsdlabs.dev` rule byte-identical, and add the `status.gsdlabs.dev` CNAME to the tunnel origin. Verify the tunnel configuration still lists the original hostnames unchanged.
 - [x] 6.2 Create the Cloudflare Access application for `status.gsdlabs.dev` (self-hosted, `session_duration: 730h`) with one allow policy for `manuelkuhs@gmail.com`. Verify that an unauthenticated request to the hostname returns the Access login and that no other email is included in the policy.
-- [ ] 6.3 Verify end to end: the allowed email reaches the page through the tunnel, the Zoho webhook callback hostname still answers without an Access challenge, and `GET /health` is still reachable on its own hostname.
+- [ ] 6.3 Verify end to end: the allowed email reaches the page through the tunnel, the Zoho webhook callback hostname still answers without an Access challenge, and `GET /health` is still reachable on its own hostname. **Machine-verified 2026-12-18:** `https://status.gsdlabs.dev/status` answers 302 to the Access login; `POST https://zoho.gsdlabs.dev/webhooks/zoho` answers 200; `GET https://zoho.gsdlabs.dev/health` answers 200; `GET https://zoho.gsdlabs.dev/status` answers 404 (the routes answer only on the status hostname). **Still open:** the authenticated view itself — the one-time PIN goes to the operator's inbox and no browser is paired on the build box, so a human has to open the page once.
 
 ## Workflow follow-up
 
