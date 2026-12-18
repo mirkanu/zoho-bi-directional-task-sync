@@ -6,10 +6,10 @@ link, a sweep counter or a configuration value.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import re
-from typing import Any, Sequence
+from typing import Any
 
 from sqlalchemy import func, select
 
@@ -33,11 +33,19 @@ ACTIVITY_KEYS = (
     KV_NIRVANA_POLL_LAST_RUN,
 )
 
+# Sync events whose action marks a successful write. The worker writes
+# action="sync" for a one-sided write and action="overwrite" when both
+# sides diverged and Zoho won (app/worker/jobs.py). Both are syncs.
+SYNC_ACTIONS = ("sync", "overwrite")
+
 # Sync events whose action marks a failed attempt. The worker writes
 # action="failed" (app/worker/jobs.py); app/health/router.py counts
 # action="error", which the worker never writes — both are counted here so a
 # failure is never invisible.
 FAILURE_ACTIONS = ("failed", "error")
+
+# How far back a failed attempt still counts against the verdict.
+FAILURE_WINDOW_HOURS = 1
 
 
 @dataclass(frozen=True)
@@ -66,15 +74,6 @@ class Activity:
     reconciler_last_run: datetime | None = None
     orphan_sweep_last_run: datetime | None = None
     nirvana_poll_last_run: datetime | None = None
-
-
-@dataclass(frozen=True)
-class StatusData:
-    counters: Counters = field(default_factory=Counters)
-    activity: Activity = field(default_factory=Activity)
-    feed: list[ChangeEntry] = field(default_factory=list)
-    queue_depth: int = 0
-    failures_last_hour: int = 0
 
 
 def _parse_iso(value: str | None) -> datetime | None:
@@ -161,7 +160,7 @@ async def read_counters(session_factory) -> Counters:
             await session.execute(
                 select(func.count())
                 .select_from(SyncEvent)
-                .where(SyncEvent.action == "sync", SyncEvent.created_at > cutoff)
+                .where(SyncEvent.action.in_(SYNC_ACTIONS), SyncEvent.created_at > cutoff)
             )
         ).scalar_one()
 
@@ -203,7 +202,7 @@ async def read_counters(session_factory) -> Counters:
 
 async def read_failures_last_hour(session_factory) -> int:
     """How many sync attempts failed in the last hour."""
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=1)
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=FAILURE_WINDOW_HOURS)
     async with session_factory() as session:
         return (
             await session.execute(
@@ -215,6 +214,35 @@ async def read_failures_last_hour(session_factory) -> int:
                 )
             )
         ).scalar_one()
+
+
+async def read_last_sync(session_factory) -> ChangeEntry | None:
+    """The most recent successful sync.
+
+    A dedicated query, NOT the head of the change feed: an hour in which the
+    orphan sweep emits a burst of rows can push every sync out of the feed's
+    first 25 rows, and the page would then say "never" while syncs are
+    happening.
+    """
+    async with session_factory() as session:
+        row = (
+            await session.execute(
+                select(SyncEvent)
+                .where(SyncEvent.action.in_(SYNC_ACTIONS))
+                .order_by(SyncEvent.created_at.desc())
+                .limit(1)
+            )
+        ).scalars().first()
+
+    if row is None:
+        return None
+    return ChangeEntry(
+        action=row.action,
+        source=row.source,
+        zoho_task_id=row.zoho_task_id,
+        reason=_reason_from_detail(row.detail),
+        created_at=row.created_at,
+    )
 
 
 async def read_activity(session_factory) -> Activity:
@@ -239,28 +267,3 @@ async def read_queue_depth(redis) -> int:
     from arq.constants import default_queue_name
 
     return int(await redis.zcard(default_queue_name))
-
-
-async def collect(session_factory, redis) -> StatusData:
-    """Gather everything the page renders, from the database and the queue."""
-    feed = await read_feed(session_factory)
-    counters = await read_counters(session_factory)
-    activity = await read_activity(session_factory)
-    failures = await read_failures_last_hour(session_factory)
-    queue_depth = await read_queue_depth(redis)
-
-    return StatusData(
-        counters=counters,
-        activity=activity,
-        feed=feed,
-        queue_depth=queue_depth,
-        failures_last_hour=failures,
-    )
-
-
-def latest_sync(feed: Sequence[ChangeEntry]) -> ChangeEntry | None:
-    """The most recent successful sync in the feed, if there is one."""
-    for entry in feed:
-        if entry.action == "sync":
-            return entry
-    return None

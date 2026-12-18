@@ -11,6 +11,11 @@ class Settings(BaseSettings):
     zoho_region: str = "eu"
     zoho_org_id: str = ""
     zoho_todoist_task_id_field: str = ""
+    # The hostname the read-only status page is served on. The container also
+    # serves the public webhook hostname, so the status routes refuse any
+    # request whose Host is not this one (a loopback address is allowed, for
+    # checks run on the box itself).
+    status_page_hostname: str = "status.gsdlabs.dev"
     zoho_terminal_statuses: str = "Completed"
     zoho_job_defer_secs: int = 2
     todoist_api_token: str

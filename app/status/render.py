@@ -6,37 +6,30 @@ browser is escaped here.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import re
 from html import escape
 from pathlib import Path
 
 TEMPLATE_DIR = Path(__file__).parent / "templates"
+TEMPLATE_PATH = TEMPLATE_DIR / "status.html"
 
 VERDICT_CLASS = {"LIVE": "live", "DEGRADED": "degraded", "DOWN": "down"}
 
-
-def _fmt_time(value: datetime | None) -> str:
-    if value is None:
-        return "never"
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+# A placeholder is {{NAME}}. The substitution is a single pass, so a value
+# that happens to contain "{{ACTIVITY}}" can never be substituted a second
+# time.
+PLACEHOLDER_RE = re.compile(r"\{\{([A-Z_]+)\}\}")
 
 
-def _age(value: datetime | None, now: datetime | None = None) -> str:
-    if value is None:
-        return "never"
-    reference = now or datetime.now(timezone.utc)
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
-    seconds = int((reference - value).total_seconds())
-    if seconds < 60:
-        return f"{seconds}s ago"
-    if seconds < 3600:
-        return f"{seconds // 60}m ago"
-    if seconds < 86400:
-        return f"{seconds // 3600}h ago"
-    return f"{seconds // 86400}d ago"
+def _template() -> str:
+    """The page template, read once and cached."""
+    global _TEMPLATE_CACHE
+    if _TEMPLATE_CACHE is None:
+        _TEMPLATE_CACHE = TEMPLATE_PATH.read_text(encoding="utf-8")
+    return _TEMPLATE_CACHE
+
+
+_TEMPLATE_CACHE: str | None = None
 
 
 def render_checks(checks: list[dict]) -> str:
@@ -81,7 +74,7 @@ def render_activity(activity: dict) -> str:
             "</div>".format(
                 state=state,
                 label=escape(label),
-                when=escape(str(entry.get("at") or "never")),
+                when=escape(str(entry.get("at_display") or "never")),
                 age=escape(str(entry.get("age") or "never")),
                 suffix=" (stale)" if stale else "",
             )
@@ -146,9 +139,14 @@ def render_last_sync(last_sync: dict | None) -> str:
 
 
 def render_feed(feed: list[dict]) -> str:
-    """The recent-changes table. Ids, actions and reasons only — never subjects."""
+    """The recent-changes table. Ids, actions and reasons only — never subjects.
+
+    The empty-feed message is part of this fragment, not a separate element:
+    the refresh script swaps the whole table body, so a message living
+    outside it would vanish on the first refresh.
+    """
     if not feed:
-        return ""
+        return '<tr><td colspan="5" class="empty">No changes recorded yet.</td></tr>'
     rows = []
     for entry in feed:
         rows.append(
@@ -171,23 +169,22 @@ def render_feed(feed: list[dict]) -> str:
 
 def render_page(snapshot: dict) -> str:
     """The full HTML page."""
-    template = (TEMPLATE_DIR / "status.html").read_text(encoding="utf-8")
     html = snapshot.get("html", {})
-    replacements = {
-        "{{VERDICT}}": escape(str(snapshot.get("verdict", "UNKNOWN"))),
-        "{{VERDICT_CLASS}}": escape(
-            str(VERDICT_CLASS.get(snapshot.get("verdict", ""), "degraded"))
-        ),
-        "{{GENERATED_AT}}": escape(str(snapshot.get("generated_at_display", ""))),
-        "{{CHECKS}}": html.get("checks", ""),
-        "{{ACTIVITY}}": html.get("activity", ""),
-        "{{COUNTERS}}": html.get("counters", ""),
-        "{{KILLSWITCHES}}": html.get("killswitches", ""),
-        "{{LAST_SYNC}}": html.get("last_sync", ""),
-        "{{FEED}}": html.get("feed", ""),
-        "{{FEED_EMPTY}}": html.get("feed_empty", ""),
-        "{{FAILING}}": escape(str(snapshot.get("failing_summary", ""))),
+    values = {
+        "VERDICT": escape(str(snapshot.get("verdict", "UNKNOWN"))),
+        "VERDICT_CLASS": escape(str(VERDICT_CLASS.get(snapshot.get("verdict", ""), "degraded"))),
+        "GENERATED_AT": escape(str(snapshot.get("generated_at_display", ""))),
+        "FAILING": escape(str(snapshot.get("failing_summary", ""))),
+        # The fragments below are already escaped where they were built.
+        "CHECKS": html.get("checks", ""),
+        "ACTIVITY": html.get("activity", ""),
+        "COUNTERS": html.get("counters", ""),
+        "KILLSWITCHES": html.get("killswitches", ""),
+        "LAST_SYNC": html.get("last_sync", ""),
+        "FEED": html.get("feed", ""),
     }
-    for placeholder, value in replacements.items():
-        template = template.replace(placeholder, value)
-    return template
+
+    def _replace(match: "re.Match[str]") -> str:
+        return values.get(match.group(1), "")
+
+    return PLACEHOLDER_RE.sub(_replace, _template())

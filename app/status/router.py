@@ -3,6 +3,12 @@
 Read-only. Nothing here writes to the database, to Redis, or to any
 provider. The routes are mounted on the existing web container, which
 already holds the database session factory and the arq Redis pool.
+
+The page is served on its own hostname behind Cloudflare Access. The
+container is also the origin of the public webhook hostname, so the routes
+refuse any request whose Host is neither the status hostname nor a loopback
+address — otherwise the page would be readable without authentication on
+`zoho.gsdlabs.dev`.
 """
 from __future__ import annotations
 
@@ -11,12 +17,13 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from app.core.config import get_settings
 from app.core.logging import get_logger
 from app.status import data as status_data
 from app.status.checks import (
     Check,
     activity_checks,
+    age_text,
+    error_detail,
     failures_check,
     kill_switches_from_settings,
     queue_check,
@@ -25,7 +32,6 @@ from app.status.checks import (
 )
 from app.status.probe import probe_zoho
 from app.status.render import (
-    _age,
     render_activity,
     render_checks,
     render_counters,
@@ -37,6 +43,27 @@ from app.status.render import (
 
 log = get_logger(__name__)
 router = APIRouter()
+
+# A request for these hosts is a local check from the box the service runs
+# on. The port is bound to 127.0.0.1, so they cannot come from the internet.
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _request_host(request: Request) -> str:
+    host = (request.headers.get("host") or "").split(":")[0].strip().lower()
+    return host
+
+
+def _host_allowed(request: Request) -> bool:
+    """Only the status hostname (or a loopback address) may see the page."""
+    from app.core.config import get_settings
+
+    host = _request_host(request)
+    if not host:
+        return False
+    if host in LOOPBACK_HOSTS:
+        return True
+    return host == get_settings().status_page_hostname.lower()
 
 
 def _display_time(value: datetime | None) -> str:
@@ -53,6 +80,9 @@ async def build_snapshot(request: Request) -> dict:
     A database or Redis failure does not raise out of here: the page still
     renders and reports the unreachable dependency as DOWN.
     """
+    from app.core.config import get_settings
+
+    settings = get_settings()
     now = datetime.now(timezone.utc)
     redis = request.app.state.redis
     session_factory = request.app.state.session_factory
@@ -68,16 +98,22 @@ async def build_snapshot(request: Request) -> dict:
         activity = await status_data.read_activity(session_factory)
         failures_last_hour = await status_data.read_failures_last_hour(session_factory)
     except Exception as exc:
-        db_error = f"{type(exc).__name__}: {exc}"[:200]
-        log.warning("status_database_unreachable", error=db_error)
+        db_error = error_detail(exc)
+        log.warning("status_database_unreachable", error=str(exc))
 
     queue_depth = 0
     redis_error = None
     try:
         queue_depth = await status_data.read_queue_depth(redis)
     except Exception as exc:
-        redis_error = f"{type(exc).__name__}: {exc}"[:200]
-        log.warning("status_redis_unreachable", error=redis_error)
+        redis_error = error_detail(exc)
+        log.warning("status_redis_unreachable", error=str(exc))
+
+    last_sync_entry = None
+    try:
+        last_sync_entry = await status_data.read_last_sync(session_factory)
+    except Exception as exc:
+        log.warning("status_last_sync_unreadable", error=str(exc))
 
     probe = await probe_zoho()
 
@@ -95,7 +131,7 @@ async def build_snapshot(request: Request) -> dict:
             fatal=True,
         ),
     ]
-    checks.extend(activity_checks(activity, now))
+    checks.extend(activity_checks(activity, now, provider=settings.task_provider))
     checks.append(queue_check(queue_depth))
     checks.append(failures_check(failures_last_hour))
     checks.append(zoho_check(probe.state, probe.detail))
@@ -107,7 +143,6 @@ async def build_snapshot(request: Request) -> dict:
         for check in checks
     ]
 
-    last_sync_entry = status_data.latest_sync(feed)
     last_sync = None
     if last_sync_entry is not None:
         last_sync = {
@@ -125,7 +160,7 @@ async def build_snapshot(request: Request) -> dict:
         activity_view[key] = {
             "at": last_run.isoformat() if last_run else None,
             "at_display": _display_time(last_run),
-            "age": _age(last_run, now),
+            "age": age_text(last_run, now),
             "stale": _is_stale_for(key, last_run, now),
         }
 
@@ -137,7 +172,7 @@ async def build_snapshot(request: Request) -> dict:
         "queue_depth": queue_depth,
     }
 
-    kills = kill_switches_from_settings(get_settings()).as_dict()
+    kills = kill_switches_from_settings(settings).as_dict()
 
     feed_view = [
         {
@@ -158,9 +193,6 @@ async def build_snapshot(request: Request) -> dict:
         "killswitches": render_kill_switches(kills),
         "last_sync": render_last_sync(last_sync),
         "feed": render_feed(feed_view),
-        "feed_empty": (
-            "" if feed_view else '<tr><td colspan="5" class="empty">No changes recorded yet.</td></tr>'
-        ),
     }
 
     return {
@@ -191,6 +223,12 @@ def _is_stale_for(key: str, last_run, now) -> bool:
 @router.get("/status", response_class=HTMLResponse)
 async def status_page(request: Request) -> HTMLResponse:
     """The read-only status page."""
+    if not _host_allowed(request):
+        # Not the status hostname: this container also serves the public
+        # webhook hostname, and the page must not be readable there.
+        log.warning("status_page_wrong_host", host=_request_host(request))
+        return HTMLResponse(status_code=404, content="Not Found")
+
     snapshot = await build_snapshot(request)
     log.info(
         "status_page_rendered",
@@ -203,5 +241,9 @@ async def status_page(request: Request) -> HTMLResponse:
 @router.get("/status.json")
 async def status_json(request: Request) -> JSONResponse:
     """The same data as JSON, for the page's auto-refresh."""
+    if not _host_allowed(request):
+        log.warning("status_json_wrong_host", host=_request_host(request))
+        return JSONResponse(status_code=404, content={"detail": "Not Found"})
+
     snapshot = await build_snapshot(request)
     return JSONResponse(content=snapshot)

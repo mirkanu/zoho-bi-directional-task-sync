@@ -25,9 +25,6 @@ STALE_FACTOR = 2
 # The queue depth above which the worker is considered to be falling behind.
 QUEUE_BACKLOG_THRESHOLD = 50
 
-# A failed sync attempt inside this window is a degraded signal.
-FAILURE_WINDOW_HOURS = 1
-
 # Verdict values.
 LIVE = "LIVE"
 DEGRADED = "DEGRADED"
@@ -133,14 +130,41 @@ def _age_text(last_run: datetime | None, now: datetime | None = None) -> str:
     return f"{seconds // 86400}d ago"
 
 
-def activity_checks(activity: Activity, now: datetime | None = None) -> list[Check]:
-    """One check per background activity, stale when it has not run recently."""
+# The single age helper, shared by the checks and the renderer.
+age_text = _age_text
+
+
+def error_detail(exc: BaseException) -> str:
+    """A page-safe summary of an exception.
+
+    The message of a database or HTTP exception carries the host, the port,
+    the database name, the user name — and a provider error body can echo
+    task content. The page shows the exception class only; the full text
+    goes to the log.
+    """
+    return type(exc).__name__
+
+
+def activity_checks(
+    activity: Activity,
+    now: datetime | None = None,
+    provider: str | None = None,
+) -> list[Check]:
+    """One check per background activity, stale when it has not run recently.
+
+    The Nirvana poll sweep only runs when Nirvana is the active provider —
+    `nirvana_poll_sweep` returns before it stamps its last-run key — so the
+    check is skipped for another provider instead of reporting a permanent
+    false failure.
+    """
     checks = []
     for name, cadence, last_run in (
         ("reconciler sweep", CADENCE_MINUTES["reconciler"], activity.reconciler_last_run),
         ("nirvana poll sweep", CADENCE_MINUTES["nirvana_poll"], activity.nirvana_poll_last_run),
         ("orphan sweep", CADENCE_MINUTES["orphan_sweep"], activity.orphan_sweep_last_run),
     ):
+        if name == "nirvana poll sweep" and provider is not None and provider != "nirvana":
+            continue
         stale = is_stale(last_run, cadence, now)
         checks.append(
             Check(
@@ -212,8 +236,3 @@ def verdict_for(checks: list[Check]) -> str:
     if any(not check.ok for check in checks):
         return DEGRADED
     return LIVE
-
-
-def failing_checks(checks: list[Check]) -> list[Check]:
-    """The checks that are not passing — named on the page."""
-    return [check for check in checks if not check.ok]

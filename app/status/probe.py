@@ -5,9 +5,13 @@ holds? The probe is a single read-only GET for at most one task record. It
 never writes, and it never refreshes the token — a missing token is reported
 as "unknown", not as a failure, so a token-refresh blip is not dressed up as
 an outage.
+
+The result is cached briefly. The page polls its JSON endpoint every 30
+seconds, and an open tab would otherwise make two Zoho calls a minute.
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
 from app.zoho.client import ZohoClient
@@ -16,6 +20,10 @@ from app.zoho.state import token_state
 PROBE_OK = "ok"
 PROBE_FAILED = "failed"
 PROBE_UNKNOWN = "unknown"
+
+# How long a probe result is reused. The page refreshes every 30 seconds, so
+# this caps an open tab at about one Zoho read per minute.
+PROBE_CACHE_SECONDS = 60
 
 
 @dataclass(frozen=True)
@@ -30,8 +38,23 @@ class ProbeResult:
         return self.state in (PROBE_OK, PROBE_UNKNOWN)
 
 
-async def probe_zoho() -> ProbeResult:
+_cache: tuple[float, ProbeResult] | None = None
+
+
+async def probe_zoho(force: bool = False) -> ProbeResult:
     """Issue one read-only Zoho request and classify the answer."""
+    global _cache
+
+    now = time.monotonic()
+    if not force and _cache is not None and now - _cache[0] < PROBE_CACHE_SECONDS:
+        return _cache[1]
+
+    result = await _run_probe()
+    _cache = (now, result)
+    return result
+
+
+async def _run_probe() -> ProbeResult:
     token = token_state.get("access_token")
     if not token:
         return ProbeResult(PROBE_UNKNOWN, "no access token held")
@@ -40,5 +63,7 @@ async def probe_zoho() -> ProbeResult:
     try:
         await client.fetch_task_sample(limit=1)
     except Exception as exc:  # any failure is a failed check, never a crash
-        return ProbeResult(PROBE_FAILED, f"{type(exc).__name__}: {exc}"[:200])
+        # Only the exception class reaches the page: the message of a Zoho
+        # error can echo task content, and the full text goes to the log.
+        return ProbeResult(PROBE_FAILED, type(exc).__name__)
     return ProbeResult(PROBE_OK, "reachable")

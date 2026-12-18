@@ -99,3 +99,7 @@ The status page SHALL be reachable only through a Cloudflare Access application 
 #### Scenario: The status page carries no shared path
 - **WHEN** the status hostname and the webhook hostname are compared
 - **THEN** they are different hostnames, and neither one's access policy covers the other
+
+#### Scenario: The page is refused on the webhook hostname
+- **WHEN** the status route is requested on the service's other, public hostname — the one that carries the webhook callback
+- **THEN** the request is answered with a not-found response and no page content, kill-switch state, counters or identifiers are returned

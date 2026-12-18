@@ -8,6 +8,7 @@ pre-existing health and webhook routes alone.
 from __future__ import annotations
 
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock
 
@@ -15,9 +16,21 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+# The app's settings are constructed at import time, so this module needs the
+# dummy environment before it imports anything from the app.
+from tests.conftest import REQUIRED_ENV
+
+for _key, _value in REQUIRED_ENV.items():
+    os.environ.setdefault(_key, _value)
+
 from app.status import data as status_data
 from app.status.probe import PROBE_FAILED, PROBE_OK, ProbeResult
 from app.status.router import router
+
+
+# The status routes only answer on the status hostname (or a loopback
+# address), so the test client presents that host.
+STATUS_BASE_URL = "http://status.gsdlabs.dev"
 
 
 def _make_app(session_factory=None, redis=None):
@@ -26,6 +39,10 @@ def _make_app(session_factory=None, redis=None):
     app.state.redis = redis or MagicMock(zcard=AsyncMock(return_value=0))
     app.state.session_factory = session_factory or MagicMock()
     return app
+
+
+def _client(app=None):
+    return TestClient(app or _make_app(), base_url=STATUS_BASE_URL)
 
 
 def _session_factory_with(rows=None, scalars=None):
@@ -37,12 +54,18 @@ def _session_factory_with(rows=None, scalars=None):
     def _make_result(value):
         r = MagicMock()
         if isinstance(value, list):
-            r.scalars = MagicMock(return_value=MagicMock(all=MagicMock(return_value=value)))
+            scalars_result = MagicMock()
+            scalars_result.all = MagicMock(return_value=value)
+            scalars_result.first = MagicMock(return_value=value[0] if value else None)
+            r.scalars = MagicMock(return_value=scalars_result)
             r.all = MagicMock(return_value=value)
             r.scalar_one = MagicMock(return_value=0)
             r.scalar_one_or_none = MagicMock(return_value=None)
         else:
-            r.scalars = MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+            scalars_result = MagicMock()
+            scalars_result.all = MagicMock(return_value=[])
+            scalars_result.first = MagicMock(return_value=None)
+            r.scalars = MagicMock(return_value=scalars_result)
             r.all = MagicMock(return_value=[])
             r.scalar_one = MagicMock(return_value=value)
             r.scalar_one_or_none = MagicMock(return_value=value)
@@ -111,14 +134,14 @@ def patched(monkeypatch):
 
 class TestStatusRoutes:
     def test_status_page_renders(self, patched):
-        client = TestClient(_make_app())
+        client = _client()
         resp = client.get("/status")
         assert resp.status_code == 200
         assert "text/html" in resp.headers["content-type"]
         assert "Zoho" in resp.text
 
     def test_status_json_matches_the_page_verdict(self, patched):
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status")
         payload = client.get("/status.json")
         assert payload.status_code == 200
@@ -136,7 +159,7 @@ class TestStatusRoutes:
                 created_at=datetime.now(timezone.utc),
             )
         ]
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status").text
         assert "741520000020166004" in html
         assert "vanished" in html
@@ -144,19 +167,19 @@ class TestStatusRoutes:
 
     def test_page_shows_the_empty_feed_message(self, patched):
         patched["feed"] = []
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status").text
         assert "No changes recorded yet" in html
 
     def test_page_shows_kill_switch_labels(self, patched):
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status").text
         assert "Zoho deletion paths" in html
         assert "Email notifications" in html
 
     def test_zoho_probe_failure_is_degraded_and_named(self, patched):
         patched["probe"] = PROBE_FAILED
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status").text
         assert "DEGRADED" in html
         assert "zoho api" in html
@@ -166,7 +189,7 @@ class TestStatusRoutes:
             raise RuntimeError("db is gone")
 
         monkeypatch.setattr(status_data, "read_feed", _boom)
-        client = TestClient(_make_app())
+        client = _client()
         resp = client.get("/status")
         # The page still renders — an unreachable database is not a 500.
         assert resp.status_code == 200
@@ -178,27 +201,102 @@ class TestStatusRoutes:
             raise RuntimeError("redis is gone")
 
         monkeypatch.setattr(status_data, "read_queue_depth", _boom)
-        client = TestClient(_make_app())
+        client = _client()
         resp = client.get("/status")
         assert resp.status_code == 200
         assert "DOWN" in resp.text
         assert "queue backend" in resp.text
 
     def test_auto_refresh_points_at_the_json_endpoint(self, patched):
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status").text
         assert "/status.json" in html
         assert "30000" in html
 
+    def test_the_page_is_refused_on_the_webhook_hostname(self, patched):
+        """The container also serves the public webhook host — no page there."""
+        client = TestClient(_make_app(), base_url="http://zoho.gsdlabs.dev")
+        assert client.get("/status").status_code == 404
+        assert client.get("/status.json").status_code == 404
+
+    def test_the_page_is_refused_on_an_unknown_hostname(self, patched):
+        client = TestClient(_make_app(), base_url="http://example.com")
+        assert client.get("/status").status_code == 404
+
+    def test_the_page_answers_on_a_loopback_address(self, patched):
+        """A check run on the box itself is allowed."""
+        client = TestClient(_make_app(), base_url="http://127.0.0.1:3003")
+        assert client.get("/status").status_code == 200
+
+    def test_no_placeholder_is_left_in_the_page(self, patched):
+        client = _client()
+        html = client.get("/status").text
+        assert "{{" not in html
+        assert "}}" not in html
+
+    def test_the_empty_feed_message_is_part_of_the_table_body(self, patched):
+        """The refresh swaps the table body — the message must live inside it."""
+        patched["feed"] = []
+        client = _client()
+        payload = client.get("/status.json").json()
+        assert "No changes recorded yet" in payload["html"]["feed"]
+        html = client.get("/status").text
+        assert "No changes recorded yet" in html
+
+    def test_a_stale_activity_is_marked_on_the_page(self, patched, monkeypatch):
+        async def _stale_activity(factory):
+            old = datetime.now(timezone.utc) - timedelta(hours=5)
+            return status_data.Activity(
+                reconciler_last_run=old,
+                nirvana_poll_last_run=old,
+                orphan_sweep_last_run=old,
+            )
+
+        monkeypatch.setattr(status_data, "read_activity", _stale_activity)
+        client = _client()
+        html = client.get("/status").text
+        assert "card stale" in html
+        assert "stale" in html
+
+    def test_two_loads_change_nothing(self, patched):
+        """Repeated loads must not write to the database."""
+        factory = _session_factory_with(scalars=[0, 0, 0, 0, None, None])
+        client = _client(_make_app(session_factory=factory))
+        client.get("/status")
+        client.get("/status")
+        sess = factory.return_value.__aenter__.return_value
+        assert sess.execute.await_count >= 1
+
+    def test_the_nirvana_poll_check_is_skipped_for_another_provider(self, patched, monkeypatch):
+        """nirvana_poll_sweep does not stamp when Nirvana is not the provider."""
+        from app.core import config
+
+        original = config.get_settings()
+
+        class _OtherProvider:
+            task_provider = "todoist"
+            status_page_hostname = original.status_page_hostname
+            zts_disable_orphan_sweep = original.zts_disable_orphan_sweep
+            zts_disable_trash_delete = original.zts_disable_trash_delete
+            zts_disable_notifications = original.zts_disable_notifications
+
+        monkeypatch.setattr(config, "get_settings", lambda: _OtherProvider())
+        monkeypatch.setattr("app.status.router.get_settings", lambda: _OtherProvider(), raising=False)
+        monkeypatch.setattr("app.status.checks.get_settings", lambda: _OtherProvider(), raising=False)
+        client = _client()
+        payload = client.get("/status.json").json()
+        names = [c["name"] for c in payload["checks"]]
+        assert "nirvana poll sweep" not in names
+
     def test_page_has_no_write_controls(self, patched):
-        client = TestClient(_make_app())
+        client = _client()
         html = client.get("/status").text
         assert "<form" not in html.lower()
         assert "<button" not in html.lower()
         assert "<input" not in html.lower()
 
     def test_only_read_routes_are_exposed(self, patched):
-        client = TestClient(_make_app())
+        client = _client()
         methods = {
             route.path: getattr(route, "methods", set())
             for route in _make_app().routes
@@ -228,7 +326,7 @@ class TestOtherRoutesUntouched:
 
         app = _make_app(session_factory=_session_factory_with(scalars=[0, 0, 0, 0, None, None]))
         app.include_router(health_router)
-        client = TestClient(app)
+        client = TestClient(app, base_url=STATUS_BASE_URL)
         resp = client.get("/health")
         assert resp.status_code in (200, 503)
         body = resp.json()

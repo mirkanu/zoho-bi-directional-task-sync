@@ -47,9 +47,10 @@ The page polls a JSON payload (`GET /status.json`) every 30 seconds and re-rende
 Checks: database reachable; Redis reachable; worker heartbeat fresh (the newest of the sweep stamps within its window); Zoho answers a read-only probe; queue depth below the backlog threshold; no `failed` event in the last hour. LIVE requires all of them; a single failure is DEGRADED; an unreachable database or Redis is DOWN. The page names the failing check rather than only showing a colour.
 *Alternative considered:* reuse `/health`'s status computation — rejected; it is scoped to the worker's reconciler and treats "errors in 24h" as an error signal, which would make the page red on a single transient failure from a day ago.
 
-**D5 — The Zoho probe is one `GET /crm/v6/Tasks` with `fields=id&per_page=1`, and is allowed to fail.**
+**D5 — The Zoho probe is one `GET /crm/v8/Tasks` with `fields=id&per_page=1`, and is allowed to fail.**
 The probe answers "can the service still talk to Zoho with the token it holds" — the failure mode that took the service down on 2026-12-05 and that no database read can detect. It is read-only and bounded to one record, and it asks for the `id` field only, so no task subject crosses the wire. A failed probe is a failed check, never a silent pass.
 Two Zoho quirks shape the request: `GET /Tasks` rejects a call without a `fields` parameter (400 `REQUIRED_PARAM_MISSING`), and it ignores `limit` — the page size is `per_page`. A `limit=1` probe returns 200 records.
+The probe result is cached for 60 seconds: the page refreshes every 30 seconds, and an open tab would otherwise make two Zoho calls a minute.
 *Alternative considered:* infer Zoho health from the age of the last sync — rejected; the poll sweeps could be masking a broken token for a full cycle, and a stale row is exactly what the page must not report as "working".
 
 **D6 — The probe is skipped gracefully when no access token is held.**
@@ -73,6 +74,14 @@ One field is not safe to show as-is: the `error` detail of a failed event is an 
 
 **D11 — The two deletion switches are labelled separately.**
 `ZTS_DISABLE_ORPHAN_SWEEP` and `ZTS_DISABLE_TRASH_DELETE` are independent, and production has the sweep armed while the trash delete is disarmed. A single combined "deletes: disarmed" label would understate a live deletion path, so the page lists each switch on its own row and the combined label reads "armed", "disarmed" or "partly armed".
+
+**D12 — The routes answer only on the status hostname.**
+The tunnel sends both `status.gsdlabs.dev` and the public `zoho.gsdlabs.dev` to the same origin, so the Access application on the status hostname is not enough on its own: the same route would answer on the public hostname with no authentication at all. The status routes therefore check the request's `Host` and refuse anything that is not the status hostname, with a not-found response and no content. A loopback address is allowed, because the port is bound to `127.0.0.1` and checks run on the box itself.
+*Alternative considered:* a tunnel-level path block for `zoho.gsdlabs.dev/status*` — rejected; it depends on the edge staying configured, and a silent change there would reopen the page. The application-level check travels with the code.
+*Alternative considered:* the page's data as a separate container on its own port — rejected; it duplicates the database credentials and the Redis plumbing, and the route would still be mounted on the same app for the shared origin.
+
+**D13 — Error text never reaches the page.**
+The message of a database exception carries the host, the port, the database and the user name; a provider error body can echo task content. The page shows the exception class only ("ConnectionError", "ZohoAPIError") and the full text goes to the log. The same rule applies to the recorded failure reason in the change feed: it is reduced to a status summary.
 
 ## Risks / Trade-offs
 

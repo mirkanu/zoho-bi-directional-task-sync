@@ -47,13 +47,19 @@ def _make_session_factory(rows=None, scalars=None):
     def _make_result(value):
         r = MagicMock()
         if isinstance(value, list):
-            r.scalars = MagicMock(return_value=MagicMock(all=MagicMock(return_value=value)))
+            scalars_result = MagicMock()
+            scalars_result.all = MagicMock(return_value=value)
+            scalars_result.first = MagicMock(return_value=value[0] if value else None)
+            r.scalars = MagicMock(return_value=scalars_result)
             r.all = MagicMock(return_value=value)
             r.first = MagicMock(return_value=value[0] if value else None)
             r.scalar_one = MagicMock(return_value=0)
             r.scalar_one_or_none = MagicMock(return_value=None)
         else:
-            r.scalars = MagicMock(return_value=MagicMock(all=MagicMock(return_value=[])))
+            scalars_result = MagicMock()
+            scalars_result.all = MagicMock(return_value=[])
+            scalars_result.first = MagicMock(return_value=None)
+            r.scalars = MagicMock(return_value=scalars_result)
             r.all = MagicMock(return_value=[])
             r.first = MagicMock(return_value=None)
             r.scalar_one = MagicMock(return_value=value)
@@ -168,25 +174,42 @@ class TestDataLayer:
 
     async def test_data_layer_issues_no_writes(self):
         """The whole data layer must be read-only."""
+        from sqlalchemy.sql import Select
+
         factory = _make_session_factory(rows=[], scalars=[0, 0, 0, 0])
         sess = factory.return_value.__aenter__.return_value
         await status_data.read_feed(factory)
         await status_data.read_counters(factory)
         await status_data.read_activity(factory)
         await status_data.read_failures_last_hour(factory)
+        await status_data.read_last_sync(factory)
+        assert sess.execute.await_count >= 1
         for call in sess.execute.await_args_list:
-            stmt = str(call.args[0]).lower()
-            assert "insert" not in stmt
-            assert "update" not in stmt
-            assert "delete" not in stmt
+            stmt = call.args[0]
+            # Every statement must be a SELECT — not an insert, update or
+            # delete. Asserting the type is exact; grepping the SQL text for
+            # "update" would trip over a column named updated_at.
+            assert isinstance(stmt, Select)
 
-    async def test_latest_sync_finds_the_newest_sync(self):
-        feed = [
-            status_data.ChangeEntry("orphan", "reconciler", "1", None, datetime.now(timezone.utc)),
-            status_data.ChangeEntry("sync", "worker", "2", None, datetime.now(timezone.utc)),
-        ]
-        assert status_data.latest_sync(feed).action == "sync"
-        assert status_data.latest_sync([]) is None
+    async def test_read_last_sync_is_a_dedicated_query(self):
+        """The last sync must not be inferred from the head of the feed."""
+        row = _event(action="sync", source="worker")
+        factory = _make_session_factory(rows=[row])
+        entry = await status_data.read_last_sync(factory)
+        assert entry is not None
+        assert entry.action == "sync"
+        assert entry.source == "worker"
+
+    async def test_read_last_sync_returns_none_without_a_sync(self):
+        factory = _make_session_factory(rows=[])
+        assert await status_data.read_last_sync(factory) is None
+
+    async def test_read_last_sync_counts_an_overwrite_as_a_sync(self):
+        row = _event(action="overwrite", source="worker")
+        factory = _make_session_factory(rows=[row])
+        entry = await status_data.read_last_sync(factory)
+        assert entry is not None
+        assert entry.action == "overwrite"
 
 
 # ---------------------------------------------------------------------------
@@ -258,13 +281,21 @@ class TestFreshness:
 # ---------------------------------------------------------------------------
 
 class TestProbe:
+    @pytest.fixture(autouse=True)
+    def _clear_probe_cache(self):
+        import app.status.probe as probe_module
+
+        probe_module._cache = None
+        yield
+        probe_module._cache = None
+
     async def test_probe_ok_when_zoho_answers(self, monkeypatch):
         from app.zoho import state
 
         monkeypatch.setitem(state.token_state, "access_token", "tok")
         monkeypatch.setattr(
             "app.status.probe.ZohoClient.fetch_task_sample",
-            AsyncMock(return_value=[{"Subject": "x"}]),
+            AsyncMock(return_value=[{"id": "1"}]),
         )
         result = await probe_zoho()
         assert result.state == PROBE_OK
@@ -282,6 +313,36 @@ class TestProbe:
         result = await probe_zoho()
         assert result.state == PROBE_FAILED
         assert result.ok is False
+
+    async def test_probe_detail_carries_no_error_text(self, monkeypatch):
+        """A Zoho error body can echo task content — only the class shows."""
+        from app.zoho import state
+
+        monkeypatch.setitem(state.token_state, "access_token", "tok")
+
+        async def _boom(self, limit=1):
+            raise RuntimeError('Subject "Call the bank" is invalid')
+
+        monkeypatch.setattr("app.status.probe.ZohoClient.fetch_task_sample", _boom)
+        result = await probe_zoho()
+        assert result.detail == "RuntimeError"
+        assert "Call the bank" not in result.detail
+
+    async def test_probe_result_is_cached_briefly(self, monkeypatch):
+        """An open tab polls every 30s — the probe must not hit Zoho each time."""
+        from app.zoho import state
+
+        monkeypatch.setitem(state.token_state, "access_token", "tok")
+        calls = []
+
+        async def _counting(self, limit=1):
+            calls.append(1)
+            return [{"id": "1"}]
+
+        monkeypatch.setattr("app.status.probe.ZohoClient.fetch_task_sample", _counting)
+        await probe_zoho()
+        await probe_zoho()
+        assert len(calls) == 1
 
     async def test_probe_unknown_without_a_token(self, monkeypatch):
         from app.zoho import state

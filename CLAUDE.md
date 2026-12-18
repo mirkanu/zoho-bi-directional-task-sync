@@ -45,7 +45,8 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
   - `LIVE` — database, queue backend, worker heartbeat (the sweep stamps in `kv_store`), queue depth, no failed sync in the last hour, and a read-only Zoho probe all pass.
   - `DEGRADED` — one of those failed.
   - `DOWN` — the database or the queue backend is unreachable. The page still renders.
-- **The Zoho probe** is one `GET /crm/v6/Tasks?fields=id&per_page=1` — a single record, no task subjects. It is the only check that can see a broken token, which no database read can detect. Zoho rejects the request without a `fields` parameter and ignores `limit` (the page size is `per_page`).
+- **The Zoho probe** is one `GET /crm/v8/Tasks?fields=id&per_page=1` — a single record, no task subjects. It is the only check that can see a broken token, which no database read can detect. Zoho rejects the request without a `fields` parameter and ignores `limit` (the page size is `per_page`). The result is cached for 60 seconds, so an open tab does not hammer Zoho.
+- **It answers only on the status hostname.** The tunnel sends both hostnames to the same container, so the routes check the request's `Host` and return 404 on anything but `status.gsdlabs.dev` (loopback is allowed for on-box checks). Without that, the page would be readable without authentication on the public webhook hostname.
 - **It shows no task subjects.** `sync_events` holds ids, hashes and reasons; titles would need extra API calls per row.
 - **After a live E2E run the page reads `DEGRADED` for an hour.** The E2E deliberately drives a 404 and records a `failed` sync event; the "no failures in the last hour" check sees it. It is a test artefact, not a fault.
 - `/health` is unchanged and still public on `zoho.gsdlabs.dev`; the status page does not replace it.
