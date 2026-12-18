@@ -1,0 +1,207 @@
+"""Status page routes — GET /status (HTML) and GET /status.json.
+
+Read-only. Nothing here writes to the database, to Redis, or to any
+provider. The routes are mounted on the existing web container, which
+already holds the database session factory and the arq Redis pool.
+"""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from app.core.config import get_settings
+from app.core.logging import get_logger
+from app.status import data as status_data
+from app.status.checks import (
+    Check,
+    activity_checks,
+    failures_check,
+    kill_switches_from_settings,
+    queue_check,
+    verdict_for,
+    zoho_check,
+)
+from app.status.probe import probe_zoho
+from app.status.render import (
+    _age,
+    render_activity,
+    render_checks,
+    render_counters,
+    render_feed,
+    render_kill_switches,
+    render_last_sync,
+    render_page,
+)
+
+log = get_logger(__name__)
+router = APIRouter()
+
+
+def _display_time(value: datetime | None) -> str:
+    if value is None:
+        return ""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+async def build_snapshot(request: Request) -> dict:
+    """Collect everything the page shows.
+
+    A database or Redis failure does not raise out of here: the page still
+    renders and reports the unreachable dependency as DOWN.
+    """
+    now = datetime.now(timezone.utc)
+    redis = request.app.state.redis
+    session_factory = request.app.state.session_factory
+
+    feed: list = []
+    counters = status_data.Counters()
+    activity = status_data.Activity()
+    failures_last_hour = 0
+    db_error = None
+    try:
+        feed = await status_data.read_feed(session_factory)
+        counters = await status_data.read_counters(session_factory)
+        activity = await status_data.read_activity(session_factory)
+        failures_last_hour = await status_data.read_failures_last_hour(session_factory)
+    except Exception as exc:
+        db_error = f"{type(exc).__name__}: {exc}"[:200]
+        log.warning("status_database_unreachable", error=db_error)
+
+    queue_depth = 0
+    redis_error = None
+    try:
+        queue_depth = await status_data.read_queue_depth(redis)
+    except Exception as exc:
+        redis_error = f"{type(exc).__name__}: {exc}"[:200]
+        log.warning("status_redis_unreachable", error=redis_error)
+
+    probe = await probe_zoho()
+
+    checks = [
+        Check(
+            name="database",
+            ok=db_error is None,
+            detail="reachable" if db_error is None else db_error,
+            fatal=True,
+        ),
+        Check(
+            name="queue backend",
+            ok=redis_error is None,
+            detail="reachable" if redis_error is None else redis_error,
+            fatal=True,
+        ),
+    ]
+    checks.extend(activity_checks(activity, now))
+    checks.append(queue_check(queue_depth))
+    checks.append(failures_check(failures_last_hour))
+    checks.append(zoho_check(probe.state, probe.detail))
+
+    verdict = verdict_for(checks)
+    failing = [check.name for check in checks if not check.ok]
+    checks_view = [
+        {"name": check.name, "ok": check.ok, "detail": check.detail}
+        for check in checks
+    ]
+
+    last_sync_entry = status_data.latest_sync(feed)
+    last_sync = None
+    if last_sync_entry is not None:
+        last_sync = {
+            "at": last_sync_entry.created_at.isoformat(),
+            "at_display": _display_time(last_sync_entry.created_at),
+            "source": last_sync_entry.source,
+        }
+
+    activity_view = {}
+    for key, last_run in (
+        ("reconciler", activity.reconciler_last_run),
+        ("nirvana_poll", activity.nirvana_poll_last_run),
+        ("orphan_sweep", activity.orphan_sweep_last_run),
+    ):
+        activity_view[key] = {
+            "at": last_run.isoformat() if last_run else None,
+            "at_display": _display_time(last_run),
+            "age": _age(last_run, now),
+            "stale": _is_stale_for(key, last_run, now),
+        }
+
+    counters_view = {
+        "linked_pairs": counters.linked_pairs,
+        "syncs_24h": counters.syncs_24h,
+        "errors_24h": counters.errors_24h,
+        "echoes_suppressed_24h": counters.echoes_suppressed_24h,
+        "queue_depth": queue_depth,
+    }
+
+    kills = kill_switches_from_settings(get_settings()).as_dict()
+
+    feed_view = [
+        {
+            "action": entry.action,
+            "source": entry.source,
+            "zoho_task_id": entry.zoho_task_id,
+            "reason": entry.reason,
+            "at": entry.created_at.isoformat(),
+            "at_display": _display_time(entry.created_at),
+        }
+        for entry in feed
+    ]
+
+    html = {
+        "checks": render_checks(checks_view),
+        "activity": render_activity(activity_view),
+        "counters": render_counters(counters_view),
+        "killswitches": render_kill_switches(kills),
+        "last_sync": render_last_sync(last_sync),
+        "feed": render_feed(feed_view),
+        "feed_empty": (
+            "" if feed_view else '<tr><td colspan="5" class="empty">No changes recorded yet.</td></tr>'
+        ),
+    }
+
+    return {
+        "verdict": verdict,
+        "failing": failing,
+        "failing_summary": ", ".join(failing),
+        "generated_at": now.isoformat(),
+        "generated_at_display": _display_time(now),
+        "checks": checks_view,
+        "counters": counters_view,
+        "activity": activity_view,
+        "last_sync": last_sync,
+        "kill_switches": kills,
+        "feed": feed_view,
+        "html": html,
+    }
+
+
+def _is_stale_for(key: str, last_run, now) -> bool:
+    from app.status.checks import CADENCE_MINUTES, is_stale
+
+    cadence = CADENCE_MINUTES.get(key)
+    if cadence is None:
+        return False
+    return is_stale(last_run, cadence, now)
+
+
+@router.get("/status", response_class=HTMLResponse)
+async def status_page(request: Request) -> HTMLResponse:
+    """The read-only status page."""
+    snapshot = await build_snapshot(request)
+    log.info(
+        "status_page_rendered",
+        verdict=snapshot["verdict"],
+        failing=snapshot["failing"],
+    )
+    return HTMLResponse(render_page(snapshot))
+
+
+@router.get("/status.json")
+async def status_json(request: Request) -> JSONResponse:
+    """The same data as JSON, for the page's auto-refresh."""
+    snapshot = await build_snapshot(request)
+    return JSONResponse(content=snapshot)

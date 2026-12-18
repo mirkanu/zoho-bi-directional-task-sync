@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Zoho / Nirvana sync — status</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --line: #262b35;
+    --text: #e6e9ef;
+    --muted: #8b93a3;
+    --live: #2ea043;
+    --degraded: #d29922;
+    --down: #f85149;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 2rem 1.25rem 4rem;
+    background: var(--bg); color: var(--text);
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  .wrap { max-width: 68rem; margin: 0 auto; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: .75rem 1rem; margin-bottom: 1.25rem; }
+  h1 { font-size: 1.35rem; margin: 0; font-weight: 650; letter-spacing: .01em; }
+  .sub { color: var(--muted); font-size: .85rem; }
+  .verdict {
+    display: inline-flex; align-items: center; gap: .6rem;
+    padding: .5rem 1.1rem; border-radius: 999px;
+    font-weight: 700; font-size: 1.05rem; letter-spacing: .06em;
+    border: 1px solid var(--line);
+  }
+  .verdict.live { background: rgba(46,160,67,.15); color: #56d364; border-color: rgba(46,160,67,.5); }
+  .verdict.degraded { background: rgba(210,153,34,.15); color: #e3b341; border-color: rgba(210,153,34,.5); }
+  .verdict.down { background: rgba(248,81,73,.15); color: #ff7b72; border-color: rgba(248,81,73,.5); }
+  .verdict.live::before { content: ""; width: .6rem; height: .6rem; border-radius: 50%; background: var(--live); }
+  .verdict.degraded::before { content: ""; width: .6rem; height: .6rem; border-radius: 50%; background: var(--degraded); }
+  .verdict.down::before { content: ""; width: .6rem; height: .6rem; border-radius: 50%; background: var(--down); }
+  .failing { color: #ff7b72; font-size: .85rem; }
+  h2 { font-size: .8rem; text-transform: uppercase; letter-spacing: .1em; color: var(--muted); margin: 2rem 0 .75rem; font-weight: 600; }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; }
+  ul.checks { list-style: none; margin: 0; padding: .25rem 1rem; }
+  .check { display: grid; grid-template-columns: 3.2rem 12rem 1fr; gap: .75rem; padding: .5rem 0; border-bottom: 1px solid var(--line); align-items: baseline; }
+  .check:last-child { border-bottom: none; }
+  .check .mark { font-size: .7rem; font-weight: 700; letter-spacing: .08em; }
+  .check.ok .mark { color: #56d364; }
+  .check.bad .mark { color: #ff7b72; }
+  .check .name { font-weight: 600; }
+  .check .detail { color: var(--muted); font-size: .88rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(13rem, 1fr)); gap: .75rem; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .9rem 1rem; }
+  .card.stale { border-color: rgba(210,153,34,.55); }
+  .card-label { color: var(--muted); font-size: .75rem; text-transform: uppercase; letter-spacing: .08em; }
+  .card-value { font-size: 1.05rem; font-weight: 600; margin-top: .3rem; }
+  .card-sub { color: var(--muted); font-size: .8rem; margin-top: .15rem; }
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(10rem, 1fr)); gap: .75rem; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .9rem 1rem; }
+  .stat-value { font-size: 1.5rem; font-weight: 650; }
+  .stat-label { color: var(--muted); font-size: .78rem; margin-top: .2rem; }
+  .switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: .75rem; }
+  .switch { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: .8rem 1rem; display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+  .switch-label { color: var(--muted); font-size: .82rem; }
+  .switch-value { font-weight: 650; font-size: .9rem; }
+  .switch.warn .switch-value { color: #e3b341; }
+  .switch.calm .switch-value { color: #56d364; }
+  table { width: 100%; border-collapse: collapse; font-size: .88rem; }
+  th { text-align: left; color: var(--muted); font-weight: 600; font-size: .75rem; text-transform: uppercase; letter-spacing: .07em; padding: .5rem .75rem; border-bottom: 1px solid var(--line); }
+  td { padding: .45rem .75rem; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  td.at { color: var(--muted); white-space: nowrap; }
+  td.id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8rem; color: var(--muted); }
+  td.empty { color: var(--muted); text-align: center; padding: 1.5rem; }
+  .action { font-weight: 600; }
+  .action-sync { color: #56d364; }
+  .action-orphan, .action-trash { color: #e3b341; }
+  .action-failed, .action-error { color: #ff7b72; }
+  footer { margin-top: 2.5rem; color: var(--muted); font-size: .8rem; border-top: 1px solid var(--line); padding-top: 1rem; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Zoho &harr; Nirvana sync</h1>
+    <span id="verdict" class="verdict {{VERDICT_CLASS}}">{{VERDICT}}</span>
+    <span class="sub">checked <span id="generated_at">{{GENERATED_AT}}</span></span>
+  </header>
+  <p id="failing" class="failing">{{FAILING}}</p>
+
+  <h2>Health checks</h2>
+  <div class="panel">
+    <ul class="checks" id="checks">{{CHECKS}}</ul>
+  </div>
+
+  <h2>Last sync</h2>
+  <div id="last_sync">{{LAST_SYNC}}</div>
+
+  <h2>Background activity</h2>
+  <div class="grid" id="activity">{{ACTIVITY}}</div>
+
+  <h2>Counters</h2>
+  <div class="stats" id="counters">{{COUNTERS}}</div>
+
+  <h2>Operational switches</h2>
+  <div class="switches" id="killswitches">{{KILLSWITCHES}}</div>
+
+  <h2>Recent changes</h2>
+  <div class="panel">
+    <table>
+      <thead>
+        <tr><th>When</th><th>Action</th><th>Source</th><th>Zoho id</th><th>Detail</th></tr>
+      </thead>
+      <tbody id="feed">{{FEED}}{{FEED_EMPTY}}</tbody>
+    </table>
+  </div>
+
+  <footer>
+    Read-only view. Nothing on this page can change a task, a link, a sweep or a setting.
+    Refreshes every 30 seconds.
+  </footer>
+</div>
+<script>
+async function refresh() {
+  try {
+    const resp = await fetch('/status.json', { cache: 'no-store' });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const verdict = document.getElementById('verdict');
+    verdict.textContent = data.verdict;
+    verdict.className = 'verdict ' + (data.verdict === 'LIVE' ? 'live' : data.verdict === 'DOWN' ? 'down' : 'degraded');
+    document.getElementById('generated_at').textContent = data.generated_at_display;
+    document.getElementById('failing').textContent = data.failing_summary ? 'failing: ' + data.failing_summary : '';
+    for (const key of Object.keys(data.html || {})) {
+      const el = document.getElementById(key);
+      if (el) el.innerHTML = data.html[key];
+    }
+  } catch (err) {
+    /* keep the last good render */
+  }
+}
+setInterval(refresh, 30000);
+</script>
+</body>
+</html>

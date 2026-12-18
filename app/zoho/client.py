@@ -109,6 +109,31 @@ class ZohoClient:
             )
         return self._handle(resp, f"GET /Tasks/{zoho_task_id}")
 
+    async def fetch_task_sample(self, limit: int = 1) -> list[dict[str, Any]]:
+        """
+        Read-only liveness probe: fetch at most `limit` task records.
+
+        Used by the status page to prove that the service can still talk to
+        Zoho with the token it holds — the failure mode that no database read
+        can detect. Read-only: a plain GET, no write parameters, no mutation.
+
+        A 204 means "no records" and is a successful answer, not a failure.
+        Raises ZohoAuthError/ZohoScopeError/ZohoRateLimitError/ZohoAPIError
+        on a non-2xx answer.
+        """
+        async with httpx.AsyncClient() as client:
+            resp = await client.get(
+                f"{self.base_url}/Tasks",
+                params={"limit": limit},
+                headers=self._headers(),
+            )
+        if resp.status_code == 204:
+            return []
+        body = self._handle(resp, f"GET /Tasks?limit={limit}")
+        if isinstance(body, dict):
+            return body.get("data", [])
+        return []
+
     async def get_fields_metadata(self, module: str = "Tasks") -> dict:
         """
         Fetch field metadata for a Zoho module and resolve:

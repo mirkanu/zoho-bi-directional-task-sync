@@ -16,6 +16,7 @@ from app.todoist.sync_manager import startup_sync
 from app.zoho.client import ZohoClient
 from app.zoho.state import token_state, zoho_field_cache
 from app.health.router import router as health_router
+from app.status.router import router as status_router
 from app.webhooks.router import router as webhooks_router
 from app.zoho.token_manager import (
     KV_ACCESS_TOKEN_KEY,
@@ -164,4 +165,5 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 app.include_router(health_router, tags=["health"])
+app.include_router(status_router, tags=["status"])
 app.include_router(webhooks_router, prefix="/webhooks", tags=["webhooks"])
