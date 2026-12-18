@@ -25,13 +25,13 @@
 ## 5. Verification
 
 - [x] 5.1 Run the full unit suite on the dev box with a sanitised environment (`scripts/verify/verify-local.sh`) and confirm the only failures are the two known pre-existing ones (`test_sender_overridden_by_env_var`, `test_orphan_sweep_first_cycle_threshold_alert_emitted`).
-- [ ] 5.2 Run `./scripts/run_live_e2e.sh` on the production VPS and confirm all 7 directions still pass, and that no email was sent by the run.
-- [ ] 5.3 Deploy to the production VPS (sync the source tree, rebuild `zoho-sync-web`, `docker compose up -d zoho-sync-worker zoho-sync-web`), then confirm `GET /health` still answers 200 and `curl 127.0.0.1:3003/status` returns the page with a LIVE verdict.
+- [x] 5.2 Run `./scripts/run_live_e2e.sh` on the production VPS and confirm all 7 directions still pass, and that no email was sent by the run.
+- [x] 5.3 Deploy to the production VPS (sync the source tree, rebuild `zoho-sync-web`, `docker compose up -d zoho-sync-worker zoho-sync-web`), then confirm `GET /health` still answers 200 and `curl 127.0.0.1:3003/status` returns the page with a LIVE verdict.
 
 ## 6. Edge exposure
 
-- [ ] 6.1 Add the tunnel ingress rule for `status.gsdlabs.dev` to `http://localhost:3003` on the `gsdlabs-production` tunnel, leaving the `zoho.gsdlabs.dev` rule byte-identical, and add the `status.gsdlabs.dev` CNAME to the tunnel origin. Verify the tunnel configuration still lists the original hostnames unchanged.
-- [ ] 6.2 Create the Cloudflare Access application for `status.gsdlabs.dev` (self-hosted, `session_duration: 730h`) with one allow policy for `manuelkuhs@gmail.com`. Verify that an unauthenticated request to the hostname returns the Access login and that no other email is included in the policy.
+- [x] 6.1 Add the tunnel ingress rule for `status.gsdlabs.dev` to `http://localhost:3003` on the `gsdlabs-production` tunnel, leaving the `zoho.gsdlabs.dev` rule byte-identical, and add the `status.gsdlabs.dev` CNAME to the tunnel origin. Verify the tunnel configuration still lists the original hostnames unchanged.
+- [x] 6.2 Create the Cloudflare Access application for `status.gsdlabs.dev` (self-hosted, `session_duration: 730h`) with one allow policy for `manuelkuhs@gmail.com`. Verify that an unauthenticated request to the hostname returns the Access login and that no other email is included in the policy.
 - [ ] 6.3 Verify end to end: the allowed email reaches the page through the tunnel, the Zoho webhook callback hostname still answers without an Access challenge, and `GET /health` is still reachable on its own hostname.
 
 ## Workflow follow-up

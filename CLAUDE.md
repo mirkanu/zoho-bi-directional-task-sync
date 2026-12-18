@@ -37,7 +37,7 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
 
 `https://status.gsdlabs.dev` — a browser page that answers "is the sync working, and when did it last work?". Added 2026-12-18.
 
-- **Access:** a Cloudflare Access application (self-hosted, `session_duration: 730h`) with exactly one allow policy: `manuelkuhs@gmail.com`. It is the only email that can reach the page.
+- **Access:** a Cloudflare Access application (self-hosted, `session_duration: 730h`) with exactly one allow policy: `manuelkuhs@gmail.com`. It is the only email that can reach the page. (Access app id `0205b640-44b7-4b75-9a27-2f680e2b8be3`; the page is served by the `gsdlabs-production` tunnel, ingress rule `status.gsdlabs.dev` → `http://localhost:3003`.)
 - **Served by the existing `zoho-sync-web` container** — `GET /status` (HTML) and `GET /status.json` (the same data, for the 30-second auto-refresh). No new container, port or dependency.
 - **Read-only.** The `app/status/` package issues SELECTs and the arq queue length, nothing else. There is no control on the page that can change a task, a link, a sweep or a setting.
 - **It is on its own hostname on purpose.** `zoho.gsdlabs.dev` stays public because it carries the Zoho webhook callback (`/webhooks/zoho`); an Access policy on that host would answer Zoho's POST with a login page and silently break the webhook.
