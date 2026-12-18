@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+import re
 from typing import Any, Sequence
 
 from sqlalchemy import func, select
@@ -89,14 +90,39 @@ def _parse_iso(value: str | None) -> datetime | None:
     return parsed
 
 
+def _safe_error_summary(text: str) -> str:
+    """Reduce an error string to a status-level summary.
+
+    The failure detail recorded by the worker is an arbitrary exception
+    string, and a Zoho error body can echo task content. The feed must not
+    display task subjects, so only a status-code summary is kept:
+    "204 Not Found" survives, everything else becomes "error".
+    """
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    head = first_line.split(" — ")[0].strip()
+    if re.fullmatch(r"\d{3}\s+[A-Za-z][A-Za-z ]{0,40}", head):
+        return head
+    if re.fullmatch(r"\d{3}", head):
+        return head
+    return "error"
+
+
 def _reason_from_detail(detail: Any) -> str | None:
     """Pull a short human reason out of a sync_events detail blob.
 
     The detail JSON holds ids, hashes and reasons — never task subjects.
+    The one free-form field is the error string, which is reduced to a
+    status summary for the same reason.
     """
     if not isinstance(detail, dict):
         return None
-    for key in ("reason", "error", "direction", "new_hash"):
+    reason = detail.get("reason")
+    if isinstance(reason, str) and reason:
+        return reason[:120]
+    error = detail.get("error")
+    if isinstance(error, str) and error:
+        return _safe_error_summary(error)
+    for key in ("direction", "new_hash"):
         value = detail.get(key)
         if isinstance(value, str) and value:
             return value[:120]

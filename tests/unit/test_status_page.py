@@ -118,6 +118,27 @@ class TestDataLayer:
         assert not hasattr(feed[0], "description")
         assert feed[0].reason == "vanished"
 
+    async def test_error_detail_is_reduced_to_a_status_summary(self):
+        """A raw error string can echo task content — it must not be shown."""
+        row = _event(
+            action="failed",
+            detail={"error": '400 — GET /Tasks/741520000020169006: {"Subject":"Call the bank"}'},
+        )
+        feed = await status_data.read_feed(_make_session_factory(rows=[row]))
+        assert feed[0].reason == "400"
+        assert "Call the bank" not in feed[0].reason
+
+    async def test_error_detail_keeps_a_status_phrase(self):
+        row = _event(action="failed", detail={"error": "204 Not Found — GET /Tasks/123"})
+        feed = await status_data.read_feed(_make_session_factory(rows=[row]))
+        assert feed[0].reason == "204 Not Found"
+
+    async def test_arbitrary_error_text_becomes_generic(self):
+        row = _event(action="failed", detail={"error": 'Subject "Call the bank" is invalid'})
+        feed = await status_data.read_feed(_make_session_factory(rows=[row]))
+        assert feed[0].reason == "error"
+        assert "Call the bank" not in feed[0].reason
+
     async def test_read_counters_reads_four_values(self):
         factory = _make_session_factory(scalars=[10, 2, 3, 82])
         counters = await status_data.read_counters(factory)
