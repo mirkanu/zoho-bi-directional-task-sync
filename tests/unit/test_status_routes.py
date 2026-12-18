@@ -132,7 +132,7 @@ def patched(monkeypatch):
     async def _read_test_window(factory):
         return None
 
-    async def _probe():
+    async def _probe(session_factory=None):
         return ProbeResult(state["probe"], "reachable" if state["probe"] == PROBE_OK else "boom")
 
     monkeypatch.setattr(status_data, "read_feed", _read_feed)

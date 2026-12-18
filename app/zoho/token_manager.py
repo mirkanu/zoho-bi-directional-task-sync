@@ -89,6 +89,21 @@ async def load_token_from_kv(session: AsyncSession) -> tuple[str | None, datetim
     return token, expires_at
 
 
+async def load_shared_token(session_factory) -> str | None:
+    """The access token the service is actually using.
+
+    The web and the worker share one OAuth client, and Zoho invalidates the
+    previous token when a new one is issued. Whichever container refreshed
+    last holds the live token; the other container's private copy can be
+    dead for up to a refresh interval. kv_store is where the live token is
+    published, so anything that asks "can the service still talk to Zoho?"
+    must use this one.
+    """
+    async with session_factory() as session:
+        token, _ = await load_token_from_kv(session)
+    return token
+
+
 async def proactive_refresh_loop(
     token_state: dict,
     session_factory: Callable[[], AsyncSession],

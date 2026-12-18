@@ -41,7 +41,7 @@ class ProbeResult:
 _cache: tuple[float, ProbeResult] | None = None
 
 
-async def probe_zoho(force: bool = False) -> ProbeResult:
+async def probe_zoho(session_factory=None, force: bool = False) -> ProbeResult:
     """Issue one read-only Zoho request and classify the answer."""
     global _cache
 
@@ -49,13 +49,26 @@ async def probe_zoho(force: bool = False) -> ProbeResult:
     if not force and _cache is not None and now - _cache[0] < PROBE_CACHE_SECONDS:
         return _cache[1]
 
-    result = await _run_probe()
+    result = await _run_probe(session_factory)
     _cache = (now, result)
     return result
 
 
-async def _run_probe() -> ProbeResult:
-    token = token_state.get("access_token")
+async def _run_probe(session_factory=None) -> ProbeResult:
+    token = None
+
+    if session_factory is not None:
+        # The shared token — the one the sync actually uses.
+        try:
+            from app.zoho.token_manager import load_shared_token
+
+            token = await load_shared_token(session_factory)
+        except Exception:
+            token = None
+
+    if not token:
+        token = token_state.get("access_token")
+
     if not token:
         return ProbeResult(PROBE_UNKNOWN, "no access token held")
 
