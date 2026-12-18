@@ -33,6 +33,23 @@ Migrated from Railway to Hetzner VPS on 2026-04-25.
 | **Webhook URL** | `https://zoho.gsdlabs.dev/webhooks/zoho` (auto-renewed by worker cron every 45 min) |
 | **Railway** | No longer used |
 
+## Status page (read-only)
+
+`https://status.gsdlabs.dev` — a browser page that answers "is the sync working, and when did it last work?". Added 2026-12-18.
+
+- **Access:** a Cloudflare Access application (self-hosted, `session_duration: 730h`) with exactly one allow policy: `manuelkuhs@gmail.com`. It is the only email that can reach the page.
+- **Served by the existing `zoho-sync-web` container** — `GET /status` (HTML) and `GET /status.json` (the same data, for the 30-second auto-refresh). No new container, port or dependency.
+- **Read-only.** The `app/status/` package issues SELECTs and the arq queue length, nothing else. There is no control on the page that can change a task, a link, a sweep or a setting.
+- **It is on its own hostname on purpose.** `zoho.gsdlabs.dev` stays public because it carries the Zoho webhook callback (`/webhooks/zoho`); an Access policy on that host would answer Zoho's POST with a login page and silently break the webhook.
+- **The verdict** is computed from live checks and the page names the failing one:
+  - `LIVE` — database, queue backend, worker heartbeat (the sweep stamps in `kv_store`), queue depth, no failed sync in the last hour, and a read-only Zoho probe all pass.
+  - `DEGRADED` — one of those failed.
+  - `DOWN` — the database or the queue backend is unreachable. The page still renders.
+- **The Zoho probe** is one `GET /crm/v6/Tasks?fields=id&per_page=1` — a single record, no task subjects. It is the only check that can see a broken token, which no database read can detect. Zoho rejects the request without a `fields` parameter and ignores `limit` (the page size is `per_page`).
+- **It shows no task subjects.** `sync_events` holds ids, hashes and reasons; titles would need extra API calls per row.
+- **After a live E2E run the page reads `DEGRADED` for an hour.** The E2E deliberately drives a 404 and records a `failed` sync event; the "no failures in the last hour" check sees it. It is a test artefact, not a fault.
+- `/health` is unchanged and still public on `zoho.gsdlabs.dev`; the status page does not replace it.
+
 ## Live E2E Test
 
 `./scripts/run_live_e2e.sh` is the canonical post-change and pre-deploy gate. It runs `scripts/e2e_nirvana_test.py` against the running worker — real Zoho API calls, real Nirvana API calls, real Redis queue, real worker consumption. Directions 1–3 drive the sync through `sync_task` jobs the worker consumes; directions 4–6 import and call the production `nirvana_poll_sweep()` directly, and direction 7 additionally drives the production `orphan_sweep()` twice, rather than waiting up to 15 min / 60 min for the cron.
