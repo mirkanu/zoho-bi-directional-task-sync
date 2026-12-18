@@ -15,7 +15,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 
 from app.core.logging import get_logger
 from app.status import data as status_data
@@ -218,6 +218,20 @@ def _is_stale_for(key: str, last_run, now) -> bool:
     if cadence is None:
         return False
     return is_stale(last_run, cadence, now)
+
+
+@router.get("/", include_in_schema=False)
+async def status_root(request: Request) -> RedirectResponse:
+    """Send the bare hostname to the page.
+
+    The status hostname exists only for this page, so its root redirects to
+    the page itself rather than answering FastAPI's JSON "Not Found".
+    """
+    if not _host_allowed(request):
+        # Not the status hostname: this container also serves the public
+        # webhook hostname, and the page must not be readable there.
+        return HTMLResponse(status_code=404, content="Not Found")
+    return RedirectResponse(url="/status", status_code=302)
 
 
 @router.get("/status", response_class=HTMLResponse)
