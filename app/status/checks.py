@@ -60,11 +60,26 @@ class KillSwitchView:
 
     @property
     def deletes_armed(self) -> bool:
+        """True only when BOTH deletion paths are live."""
         return not self.orphan_sweep_disarmed and not self.trash_delete_disarmed
 
     @property
+    def deletes_state(self) -> str:
+        """armed / disarmed / partly armed.
+
+        The two deletion paths are separate switches, so a combined label has
+        to say "partly armed" when only one of them can delete — otherwise the
+        page understates a live deletion path.
+        """
+        if self.deletes_armed:
+            return "armed"
+        if self.orphan_sweep_disarmed and self.trash_delete_disarmed:
+            return "disarmed"
+        return "partly armed"
+
+    @property
     def deletes_label(self) -> str:
-        return "armed" if self.deletes_armed else "disarmed"
+        return self.deletes_state
 
     @property
     def notifications_label(self) -> str:

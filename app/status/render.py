@@ -118,7 +118,7 @@ def render_kill_switches(kills: dict) -> str:
         ("Trash delete", "disarmed" if kills.get("trash_delete_disarmed") else "armed"),
         ("Email notifications", kills.get("notifications")),
     ):
-        warn = str(value) in ("armed", "muted")
+        warn = str(value) in ("armed", "partly armed", "muted")
         rows.append(
             '<div class="switch {cls}"><span class="switch-label">{label}</span>'
             '<span class="switch-value">{value}</span></div>'.format(

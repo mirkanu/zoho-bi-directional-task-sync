@@ -304,6 +304,17 @@ class TestKillSwitches:
         assert view.deletes_label == "disarmed"
         assert view.notifications_label == "muted"
 
+    def test_one_armed_deletion_path_reads_as_partly_armed(self):
+        """The orphan sweep and the trash delete are separate switches."""
+        settings = MagicMock(
+            zts_disable_orphan_sweep=False,
+            zts_disable_trash_delete=True,
+            zts_disable_notifications=False,
+        )
+        view = kill_switches_from_settings(settings)
+        assert view.deletes_armed is False
+        assert view.deletes_label == "partly armed"
+
     def test_view_serialises_for_the_page(self):
         settings = MagicMock(
             zts_disable_orphan_sweep=False,
