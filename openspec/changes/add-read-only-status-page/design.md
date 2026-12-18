@@ -83,6 +83,17 @@ The tunnel sends both `status.gsdlabs.dev` and the public `zoho.gsdlabs.dev` to 
 **D13 — Error text never reaches the page.**
 The message of a database exception carries the host, the port, the database and the user name; a provider error body can echo task content. The page shows the exception class only ("ConnectionError", "ZohoAPIError") and the full text goes to the log. The same rule applies to the recorded failure reason in the change feed: it is reduced to a status summary.
 
+**D14 — A test run's failures are attributed, not counted as a fault.**
+The live E2E drives failures on purpose — a deleted Zoho task, a 404, a trash cascade. Those land in `sync_events` like any other failure, so a test run left the page reading DEGRADED for an hour, which is how a healthy service ends up looking broken. The E2E now records the window it ran in (`kv_store` key `test_run_last_window`), and the page excludes failures inside that window from the verdict. They are still counted, still listed in the feed, and marked "(test run)" there — a test never hides a real failure that happened next to it.
+*Alternative considered:* deleting the test's audit rows after the run — rejected; the audit log is a record of what happened, and a test should not rewrite it. A window marker says "this was a test" without erasing anything.
+
+**D15 — The browser renders the times.**
+Every timestamp is emitted as a `<time>` element carrying the instant, and the page's script renders it with `Intl.DateTimeFormat` in the reader's locale and timezone, naming the zone. The server's own timezone never appears. Doing it in the browser is the only way to know the reader's timezone, and it needs no configuration.
+*Alternative considered:* a configured server-side timezone — rejected; the reader may not be in the server's timezone, and the page has exactly one reader.
+
+**D16 — The operational switches are states, not alarms.**
+"Orphan sweep: armed" is the normal state of a live deletion path, and rendering it in a warning colour made a healthy page look alarming. The switches are rendered in the ordinary text colour, with an off switch quieter still. Colour on this page means a failed check and nothing else.
+
 ## Risks / Trade-offs
 
 - **A Zoho probe per page load costs an API call** → one `GET` with `limit=1` per load, read-only, and the page is a handful of views a day. The probe is rate-limited by the page's own refresh interval.

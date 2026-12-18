@@ -40,6 +40,7 @@ from app.status.render import (
     render_last_sync,
     render_page,
 )
+from app.status.testmarker import is_test_induced
 
 log = get_logger(__name__)
 router = APIRouter()
@@ -90,13 +91,15 @@ async def build_snapshot(request: Request) -> dict:
     feed: list = []
     counters = status_data.Counters()
     activity = status_data.Activity()
-    failures_last_hour = 0
+    failures: list = []
+    test_window = None
     db_error = None
     try:
         feed = await status_data.read_feed(session_factory)
         counters = await status_data.read_counters(session_factory)
         activity = await status_data.read_activity(session_factory)
-        failures_last_hour = await status_data.read_failures_last_hour(session_factory)
+        failures = await status_data.read_failures_last_hour(session_factory)
+        test_window = await status_data.read_test_window(session_factory)
     except Exception as exc:
         db_error = error_detail(exc)
         log.warning("status_database_unreachable", error=str(exc))
@@ -133,7 +136,7 @@ async def build_snapshot(request: Request) -> dict:
     ]
     checks.extend(activity_checks(activity, now, provider=settings.task_provider))
     checks.append(queue_check(queue_depth))
-    checks.append(failures_check(failures_last_hour))
+    checks.append(failures_check(failures, test_window))
     checks.append(zoho_check(probe.state, probe.detail))
 
     verdict = verdict_for(checks)
@@ -174,17 +177,25 @@ async def build_snapshot(request: Request) -> dict:
 
     kills = kill_switches_from_settings(settings).as_dict()
 
-    feed_view = [
-        {
-            "action": entry.action,
-            "source": entry.source,
-            "zoho_task_id": entry.zoho_task_id,
-            "reason": entry.reason,
-            "at": entry.created_at.isoformat(),
-            "at_display": _display_time(entry.created_at),
-        }
-        for entry in feed
-    ]
+    feed_view = []
+    for entry in feed:
+        reason = entry.reason
+        if entry.action in status_data.FAILURE_ACTIONS and is_test_induced(
+            entry.created_at, test_window
+        ):
+            # A failure the live E2E drove on purpose — say so, so the feed
+            # explains itself.
+            reason = f"{reason or 'failed'} (test run)"
+        feed_view.append(
+            {
+                "action": entry.action,
+                "source": entry.source,
+                "zoho_task_id": entry.zoho_task_id,
+                "reason": reason,
+                "at": entry.created_at.isoformat(),
+                "at_display": _display_time(entry.created_at),
+            }
+        )
 
     html = {
         "checks": render_checks(checks_view),

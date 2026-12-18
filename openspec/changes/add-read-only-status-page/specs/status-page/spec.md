@@ -33,6 +33,23 @@ The system SHALL show one overall verdict — LIVE, DEGRADED or DOWN — derived
 - **WHEN** the database or the queue backend cannot be reached
 - **THEN** the page still renders and reports the failure as DOWN, naming the unreachable dependency
 
+#### Scenario: A failure caused by a test run
+- **WHEN** a sync failure inside the recorded window of a test run is reported
+- **THEN** the verdict is not degraded by it, the count still includes it, and the change feed marks the entry as caused by a test run
+- **AND** a failure outside any test window still degrades the verdict
+
+### Requirement: Times in the reader's timezone
+The page SHALL render every instant in the timezone and locale of the browser reading it. The server SHALL supply the instant itself, and the browser SHALL decide how to display it. The page SHALL name the timezone it is showing.
+
+#### Scenario: A reader in another timezone
+- **WHEN** the page is opened by a reader whose timezone differs from the server's
+- **THEN** every timestamp on the page — the check time, the last sync, the sweep times and the change feed — is shown in that reader's timezone
+- **AND** the timezone is named on the page
+
+#### Scenario: The page is refreshed
+- **WHEN** the auto-refresh replaces the page content
+- **THEN** the new timestamps are rendered in the reader's timezone as well
+
 ### Requirement: Live Zoho probe
 The system SHALL verify that the Zoho API answers by issuing a single read-only request for at most one task record, and SHALL treat a failure of that request as a failed health check rather than as an absence of tasks.
 

@@ -194,18 +194,41 @@ def queue_check(depth: int) -> Check:
     )
 
 
-def failures_check(failures_last_hour: int) -> Check:
-    """No sync attempt may have failed in the last hour."""
-    ok = failures_last_hour == 0
-    return Check(
-        name="recent failures",
-        ok=ok,
-        detail=(
-            "no failures in the last hour"
-            if ok
-            else f"{failures_last_hour} failed sync attempt(s) in the last hour"
-        ),
-    )
+def failures_check(
+    failures: list,
+    test_window: tuple | None = None,
+) -> Check:
+    """No *real* sync failure in the last hour.
+
+    A test run drives failures on purpose. Those are excluded from the
+    verdict — but they are still counted and named, so a test run never
+    hides a real fault that happened next to it.
+    """
+    from app.status.testmarker import is_test_induced
+
+    test_induced = [f for f in failures if is_test_induced(f, test_window)]
+    real = [f for f in failures if not is_test_induced(f, test_window)]
+
+    if not real:
+        if test_induced:
+            return Check(
+                name="recent failures",
+                ok=True,
+                detail=(
+                    f"no real failures in the last hour "
+                    f"({len(test_induced)} from a test run)"
+                ),
+            )
+        return Check(
+            name="recent failures",
+            ok=True,
+            detail="no failures in the last hour",
+        )
+
+    detail = f"{len(real)} failed sync attempt(s) in the last hour"
+    if test_induced:
+        detail += f" ({len(test_induced)} more from a test run)"
+    return Check(name="recent failures", ok=False, detail=detail)
 
 
 def zoho_check(probe: str, detail: str = "") -> Check:

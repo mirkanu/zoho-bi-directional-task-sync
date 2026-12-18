@@ -200,20 +200,38 @@ async def read_counters(session_factory) -> Counters:
     )
 
 
-async def read_failures_last_hour(session_factory) -> int:
-    """How many sync attempts failed in the last hour."""
+async def read_failures_last_hour(session_factory) -> list[datetime]:
+    """When each sync attempt failed in the last hour.
+
+    The timestamps, not just a count: the page needs them to tell a real
+    failure from one a test run caused on purpose.
+    """
     cutoff = datetime.now(timezone.utc) - timedelta(hours=FAILURE_WINDOW_HOURS)
     async with session_factory() as session:
-        return (
+        rows = (
             await session.execute(
-                select(func.count())
-                .select_from(SyncEvent)
+                select(SyncEvent.created_at)
                 .where(
                     SyncEvent.action.in_(FAILURE_ACTIONS),
                     SyncEvent.created_at > cutoff,
                 )
+                .order_by(SyncEvent.created_at.desc())
             )
-        ).scalar_one()
+        ).scalars().all()
+    return list(rows)
+
+
+async def read_test_window(session_factory) -> tuple[datetime, datetime] | None:
+    """The window of the last test run, if one was recorded."""
+    from app.status.testmarker import KV_TEST_RUN_KEY, parse_window
+
+    async with session_factory() as session:
+        raw = (
+            await session.execute(
+                select(KVStore.value).where(KVStore.key == KV_TEST_RUN_KEY)
+            )
+        ).scalar_one_or_none()
+    return parse_window(raw)
 
 
 async def read_last_sync(session_factory) -> ChangeEntry | None:
