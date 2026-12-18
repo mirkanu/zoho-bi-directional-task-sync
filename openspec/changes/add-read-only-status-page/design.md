@@ -94,6 +94,9 @@ Every timestamp is emitted as a `<time>` element carrying the instant, and the p
 **D16 — The operational switches are states, not alarms.**
 "Orphan sweep: armed" is the normal state of a live deletion path, and rendering it in a warning colour made a healthy page look alarming. The switches are rendered in the ordinary text colour, with an off switch quieter still. Colour on this page means a failed check and nothing else.
 
+**D17 — The error counter counts the service, not the tests.**
+The 24-hour error counter counted every failure in the audit log, including the ones the live E2E drove on purpose, so it read "5 errors" on a service that had never failed. The counter now excludes failures inside a recorded test window and states how many it excluded. The raw rows are still in the feed, marked "(test run)".
+
 ## Risks / Trade-offs
 
 - **A Zoho probe per page load costs an API call** → one `GET` with `limit=1` per load, read-only, and the page is a handful of views a day. The probe is rate-limited by the page's own refresh interval.

@@ -94,21 +94,31 @@ def render_activity(activity: dict) -> str:
 
 
 def render_counters(counters: dict) -> str:
-    """The numeric counters."""
+    """The numeric counters.
+
+    The error counter shows the failures of the service itself. Failures a
+    test run caused on purpose are shown separately, so the number never
+    reads as a fault that is not there.
+    """
+    excluded = counters.get("test_errors_24h") or 0
+    error_note = (
+        f'<div class="stat-note">{excluded} from test runs</div>' if excluded else ""
+    )
     items = (
-        ("Linked task pairs", counters.get("linked_pairs")),
-        ("Syncs (24h)", counters.get("syncs_24h")),
-        ("Errors (24h)", counters.get("errors_24h")),
-        ("Echoes suppressed (24h)", counters.get("echoes_suppressed_24h")),
-        ("Queue depth", counters.get("queue_depth")),
+        ("Linked task pairs", counters.get("linked_pairs"), ""),
+        ("Syncs (24h)", counters.get("syncs_24h"), ""),
+        ("Errors (24h)", counters.get("errors_24h"), error_note),
+        ("Echoes suppressed (24h)", counters.get("echoes_suppressed_24h"), ""),
+        ("Queue depth", counters.get("queue_depth"), ""),
     )
     cells = "".join(
         '<div class="stat"><div class="stat-value">{value}</div>'
-        '<div class="stat-label">{label}</div></div>'.format(
+        '<div class="stat-label">{label}</div>{note}</div>'.format(
             value=escape(str(value if value is not None else 0)),
             label=escape(str(label)),
+            note=note,
         )
-        for label, value in items
+        for label, value, note in items
     )
     return cells
 

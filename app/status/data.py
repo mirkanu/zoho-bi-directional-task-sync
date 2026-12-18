@@ -65,6 +65,9 @@ class Counters:
     errors_24h: int = 0
     echoes_suppressed_24h: int = 0
     linked_pairs: int = 0
+    # Failures a test run caused on purpose — counted here, kept out of
+    # errors_24h.
+    test_errors_24h: int = 0
 
 
 @dataclass(frozen=True)
@@ -151,8 +154,16 @@ async def read_feed(session_factory, limit: int = FEED_LIMIT) -> list[ChangeEntr
     ]
 
 
-async def read_counters(session_factory) -> Counters:
-    """24-hour counters plus the number of linked task pairs."""
+async def read_counters(session_factory, test_window=None) -> Counters:
+    """24-hour counters plus the number of linked task pairs.
+
+    Failures a test run caused on purpose are counted separately: they are
+    real rows in the audit log, but they are not errors of the service, and
+    a counter that says "5 errors" when the service is fine is exactly the
+    kind of noise the page must not produce.
+    """
+    from app.status.testmarker import is_test_induced
+
     cutoff = datetime.now(timezone.utc) - timedelta(hours=24)
 
     async with session_factory() as session:
@@ -164,16 +175,16 @@ async def read_counters(session_factory) -> Counters:
             )
         ).scalar_one()
 
-        errors_24h = (
+        failure_times = (
             await session.execute(
-                select(func.count())
-                .select_from(SyncEvent)
+                select(SyncEvent.created_at)
                 .where(
                     SyncEvent.action.in_(FAILURE_ACTIONS),
                     SyncEvent.created_at > cutoff,
                 )
             )
-        ).scalar_one()
+        ).scalars().all()
+        errors_24h = sum(1 for moment in failure_times if not is_test_induced(moment, test_window))
 
         echoes_24h = (
             await session.execute(
@@ -197,6 +208,7 @@ async def read_counters(session_factory) -> Counters:
         errors_24h=errors_24h,
         echoes_suppressed_24h=echoes_24h,
         linked_pairs=linked_pairs,
+        test_errors_24h=len(failure_times) - errors_24h,
     )
 
 

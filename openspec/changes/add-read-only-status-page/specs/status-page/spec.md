@@ -76,6 +76,10 @@ The page SHALL report the time of the most recent sync and the source that produ
 - **WHEN** the most recent orphan sweep is older than its expected window
 - **THEN** the page marks that activity as stale rather than presenting it as current
 
+#### Scenario: Failures caused by a test run
+- **WHEN** the 24-hour window contains failures that a recorded test run caused
+- **THEN** the error counter counts the failures of the service only, and the page states how many came from test runs
+
 ### Requirement: Kill-switch visibility
 The page SHALL report the current state of the operational kill-switches that govern deletion and notification, so that the page cannot be read as saying "everything is fine" while the destructive paths are disarmed or the notifications are muted.
 
