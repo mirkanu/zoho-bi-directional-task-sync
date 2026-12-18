@@ -47,8 +47,9 @@ The page polls a JSON payload (`GET /status.json`) every 30 seconds and re-rende
 Checks: database reachable; Redis reachable; worker heartbeat fresh (the newest of the sweep stamps within its window); Zoho answers a read-only probe; queue depth below the backlog threshold; no `failed` event in the last hour. LIVE requires all of them; a single failure is DEGRADED; an unreachable database or Redis is DOWN. The page names the failing check rather than only showing a colour.
 *Alternative considered:* reuse `/health`'s status computation — rejected; it is scoped to the worker's reconciler and treats "errors in 24h" as an error signal, which would make the page red on a single transient failure from a day ago.
 
-**D5 — The Zoho probe is one `GET /crm/v6/Tasks` with `limit=1`, and is allowed to fail.**
-The probe answers "can the service still talk to Zoho with the token it holds" — the failure mode that took the service down on 2026-12-05 and that no database read can detect. It is read-only and bounded to one record. A failed probe is a failed check, never a silent pass.
+**D5 — The Zoho probe is one `GET /crm/v6/Tasks` with `fields=id&per_page=1`, and is allowed to fail.**
+The probe answers "can the service still talk to Zoho with the token it holds" — the failure mode that took the service down on 2026-12-05 and that no database read can detect. It is read-only and bounded to one record, and it asks for the `id` field only, so no task subject crosses the wire. A failed probe is a failed check, never a silent pass.
+Two Zoho quirks shape the request: `GET /Tasks` rejects a call without a `fields` parameter (400 `REQUIRED_PARAM_MISSING`), and it ignores `limit` — the page size is `per_page`. A `limit=1` probe returns 200 records.
 *Alternative considered:* infer Zoho health from the age of the last sync — rejected; the poll sweeps could be masking a broken token for a full cycle, and a stale row is exactly what the page must not report as "working".
 
 **D6 — The probe is skipped gracefully when no access token is held.**
@@ -64,10 +65,14 @@ Poll and reconciler sweeps run every 15 minutes, the orphan sweep hourly, the we
 
 **D9 — No task subjects, and no per-row Zoho calls.**
 `sync_events` carries ids, hashes and reasons only. The feed shows the Zoho task id, the action, the source, the reason and the time, and links out to Zoho rather than embedding titles. Fetching titles would mean one API call per feed row.
+One field is not safe to show as-is: the `error` detail of a failed event is an arbitrary exception string, and a Zoho error body can echo task content. It is reduced to a status summary — `204 Not Found`, `400` — and anything that does not match that shape becomes `error`.
 *Alternative considered:* store subjects in `sync_events` so the page can show them — rejected; that writes task content into the audit log and changes the shape of data the sync deliberately keeps minimal.
 
 **D10 — The feed is bounded (25 rows) and rendered from a single indexed query.**
 `sync_events` has an index on `created_at`; the query is `ORDER BY created_at DESC LIMIT 25`. No unbounded scans.
+
+**D11 — The two deletion switches are labelled separately.**
+`ZTS_DISABLE_ORPHAN_SWEEP` and `ZTS_DISABLE_TRASH_DELETE` are independent, and production has the sweep armed while the trash delete is disarmed. A single combined "deletes: disarmed" label would understate a live deletion path, so the page lists each switch on its own row and the combined label reads "armed", "disarmed" or "partly armed".
 
 ## Risks / Trade-offs
 
